@@ -27,6 +27,7 @@ bool kg_session_start(struct kg_session *s);
 bool kg_session_step(struct kg_session *s, int timeout_ms, int wake);  /* false: the core is gone, start again */
 void kg_session_stop(struct kg_session *s);
 void kg_session_list(struct kg_session *s);
+bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n);      /* for research */
 bool kg_orbits_save(const struct kg_nav *n, const char *path);
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now);     /* RINEX: our own, or public ones */
 double kg_boottime(void);

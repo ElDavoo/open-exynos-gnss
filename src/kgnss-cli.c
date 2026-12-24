@@ -58,7 +58,7 @@ static void epoch(void *a, struct kg_session *s)
 int main(int argc, char **argv)
 {
 	static struct kg_session s = { .fd = -1, .now = now, .log = out, .epoch = epoch };
-	const char *save = NULL;
+	const char *save = NULL, *extra = NULL;	/* -x MID:HEX@SECONDS, a raw message for research */
 	double seconds = 60;
 
 	t0 = kg_boottime();
@@ -71,6 +71,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-t") && i + 1 < argc) seconds = atof(argv[++i]);
 		else if (!strcmp(argv[i], "-o") && i + 1 < argc) printf("%d orbits\n", kg_orbits_load(&s.eng.nav, argv[++i], now(NULL)));
 		else if (!strcmp(argv[i], "-w") && i + 1 < argc) save = argv[++i];
+		else if (!strcmp(argv[i], "-x") && i + 1 < argc) extra = argv[++i];
 		else if (!strcmp(argv[i], "-c")) s.chat = true;
 		else if (!strcmp(argv[i], "-q")) quiet = true;
 		else if (!strcmp(argv[i], "-z") && i + 1 < argc) kg_hint_zone(&s.eng, argv[++i]);
@@ -81,8 +82,24 @@ int main(int argc, char **argv)
 			sleep(1);
 			continue;
 		}
-		while (kg_boottime() - t0 < seconds && kg_session_step(&s, 500, -1))
-			;
+		while (kg_boottime() - t0 < seconds && kg_session_step(&s, 500, -1)) {
+			unsigned mid, at = 5, x;
+			uint8_t b[256];
+			size_t n = 0;
+			const char *p, *w;
+
+			if (!extra || sscanf(extra, "%x:", &mid) != 1 || !(p = strchr(extra, ':')))
+				continue;
+			w = strchr(extra, '@');
+			if (w)
+				at = atoi(w + 1);
+			if (kg_boottime() - s.started < at)
+				continue;
+			for (p++; n < sizeof(b) && *p != '@' && sscanf(p, "%2x", &x) == 1; p += 2)
+				b[n++] = x;
+			printf("message %#x with %zu bytes: %s\n", mid, n, kg_session_raw(&s, mid, b, n) ? "sent" : "not sent");
+			extra = NULL;
+		}
 	}
 	kg_session_stop(&s);
 	if (save)

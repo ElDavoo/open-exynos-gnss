@@ -79,6 +79,11 @@ static bool send_message(struct kg_session *s, uint16_t mid, const void *d, size
 	return false;
 }
 
+bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n)
+{
+	return send_message(s, mid, d, n);
+}
+
 bool kg_session_start(struct kg_session *s)
 {
 	struct load l = { s->fwlen, 0, (uintptr_t)s->fw };
