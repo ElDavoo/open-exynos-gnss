@@ -579,7 +579,8 @@ static void publish(struct kg_engine *e, int used)
 	f->lon = pos[1] * R2D;
 	f->alt = pos[2];
 	f->ve = v[0]; f->vn = v[1]; f->vu = v[2];
-	f->hacc = 1.1 * sqrt(c[0] + c[1]);
+	/* with few satellites one reflection is enough to shift everything */
+	f->hacc = (used < 6 ? 1.7 : 1.1) * sqrt(c[0] + c[1]);
 	f->vacc = 2 * sqrt(c[2]);               /* a reflection from high above shifts the height for minutes */
 	f->sacc = sqrt(cv[0] + cv[1]);
 	f->drift = e->x[X_D] / CLIGHT;

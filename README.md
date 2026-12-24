@@ -21,6 +21,7 @@ Tested on one SM-T585, indoors at a window, in December 2026:
 - Recordings of the same signals, replayed: 12.5, 12.1 and 14.2 m. Samsung's software in the same recordings: 4.1, 27.0 and 9.1 m
 - Up to 16 satellites tracked at the same time
 - The reported accuracy fits the real error (68 % of the errors are within 0.7 to 1.3 times the reported value)
+- Works again after sleep, 3 of 3 times. With only 3 or 4 usable satellites a position took 50 to 100 seconds, and errors up to 113 m were seen
 - Runs in Android's GNSS service with SELinux enforcing, with 7 MB of memory for the whole service
 
 Not tested or missing:
