@@ -1,0 +1,322 @@
+/* SPDX-License-Identifier: MIT */
+/* Runs the core through /dev/gnss_ipc: start, search lists, measurements. See PROTOCOL.md */
+#include "session.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DEVICE "/dev/gnss_ipc"
+#define IOC_RESET _IO('K', 0)
+#define IOC_LOAD _IO('K', 1)
+#define IOC_BCMD _IO('K', 3)
+struct load { uint32_t size, offset; uint64_t data; };
+struct bcmd { uint16_t flags, cmd; uint32_t p1, p2, ret; };
+
+double kg_boottime(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_BOOTTIME, &t);
+	return t.tv_sec + t.tv_nsec * 1e-9;
+}
+static void say(struct kg_session *s, const char *f, ...)
+{
+	char b[300];
+	va_list a;
+
+	va_start(a, f);
+	vsnprintf(b, sizeof(b), f, a);
+	va_end(a);
+	if (s->log)
+		s->log(s->arg, b);
+}
+
+bool kg_session_firmware(struct kg_session *s, const char *path)
+{
+	FILE *f = fopen(path, "rb");
+
+	if (!f)
+		return false;
+	free(s->fw);
+	s->fw = malloc(1 << 20);
+	s->fwlen = fread(s->fw, 1, 1 << 20, f);
+	fclose(f);
+	return s->fwlen > 0x204;
+}
+
+static bool command(struct kg_session *s, uint16_t flags, uint16_t cmd, uint32_t p1, uint32_t p2, uint32_t *ret)
+{
+	struct bcmd b = { flags, cmd, p1, p2, 0 };
+
+	if (ioctl(s->fd, IOC_BCMD, &b)) {
+		say(s, "command %#x: %s", cmd, strerror(errno));
+		return false;
+	}
+	if (ret)
+		*ret = b.ret;
+	return true;
+}
+static bool send_message(struct kg_session *s, uint16_t mid, const void *d, size_t n)
+{
+	uint8_t b[4096];
+	size_t len = kg_frame(b, sizeof(b), mid, d, n);
+
+	for (int i = 0; len && i < 5; i++) {
+		if (write(s->fd, b, len) == (ssize_t)len)
+			return true;
+		usleep(10000);
+	}
+	say(s, "message %#x not sent: %s", mid, strerror(errno));
+	return false;
+}
+
+bool kg_session_start(struct kg_session *s)
+{
+	struct load l = { s->fwlen, 0, (uintptr_t)s->fw };
+	uint32_t id = 0;
+
+	s->ready = s->rough = false;
+	s->ps.len = s->ps.done = 0;
+	s->seq = 0;
+	s->sent = s->corrected = 0;
+	if (s->eng.run) {
+		s->eng.coff = s->eng.x[X_D] / CLIGHT;
+		s->eng.cunc = 800;              /* the crystal follows the temperature */
+	}
+	s->eng.run = false;
+	s->eng.g0.time = 0;
+	s->eng.tunc = 1e9;
+	if (s->fd < 0 && (s->fd = open(DEVICE, O_RDWR | O_CLOEXEC)) < 0) {
+		say(s, "%s: %s", DEVICE, strerror(errno));
+		return false;
+	}
+	ioctl(s->fd, IOC_RESET, 0);
+	usleep(30000);
+	for (uint8_t b[4096]; read(s->fd, b, sizeof(b)) > 0;)
+		;
+	if (!command(s, 0, 0x21, 0, 0, NULL) || !command(s, 0, 0x22, 0, 0, &id))
+		return false;
+	if (id != 0x03440411)
+		say(s, "unknown chip %#x", id);
+	if (ioctl(s->fd, IOC_LOAD, &l)) {
+		say(s, "firmware: %s", strerror(errno));
+		return false;
+	}
+	if (!command(s, 4, 1, 0x50000000, s->fwlen, NULL))
+		return false;
+	s->started = s->heard = kg_boottime();
+	return send_message(s, 0x2b, "\3\0\0\0\1\0\1", 7);
+}
+
+void kg_session_stop(struct kg_session *s)
+{
+	if (s->fd >= 0) {
+		ioctl(s->fd, IOC_RESET, 0);
+		close(s->fd);
+	}
+	s->fd = -1;
+	s->ready = false;
+}
+
+static uint64_t clock_now(const struct kg_session *s)
+{
+	return s->clock + (uint64_t)((kg_boottime() - s->at) * KG_TICK);
+}
+void kg_session_list(struct kg_session *s)
+{
+	uint8_t b[3200];
+	size_t n = kg_list(&s->eng, clock_now(s), ++s->seq, b, sizeof(b));
+
+	send_message(s, 0x13, b, n);
+	s->sent = kg_boottime();
+}
+static void rough_time(struct kg_session *s)
+{
+	gtime_t t = { 0 };
+
+	if (s->eng.run || !s->now || !s->clock)
+		return;
+	t = s->now(s->arg);
+	if (t.time) {
+		kg_set_time(&s->eng, clock_now(s), t);
+		s->rough = true;
+	}
+}
+
+static void message(struct kg_session *s, const struct kg_msg *m)
+{
+	double now = kg_boottime();
+
+	switch (m->mid) {
+	case 0x34:
+		if (m->len >= 20) {
+			uint64_t c;
+
+			memcpy(&c, m->data + 12, 8);
+			s->clock = c;
+			s->at = now;
+		}
+		break;
+	case 0x3e:
+		if (s->chat && m->len > 16)
+			say(s, "core: %.*s", (int)strnlen((const char *)m->data + 16, m->len - 16), m->data + 16);
+		break;
+	case 0x4d:
+		say(s, "firmware %.*s", (int)m->len - 4, m->data + 4);
+		break;
+	case 0x4e:
+		if (!s->ready) {
+			s->ready = true;
+			kg_session_list(s);
+			rough_time(s);
+			kg_session_list(s);
+		}
+		break;
+	case 0x51: {
+		char id[16];
+		gtime_t t = kg_time(&s->eng, s->eng.clock ? s->eng.clock : clock_now(s));
+		int sat;
+
+		if (!t.time)
+			break;
+		sat = kg_nav_message(&s->eng.nav, m->data, m->len, t);
+		if (sat) {
+			satno2id(sat, id);
+			say(s, "orbit of %s", id);
+		}
+		break;
+	}
+	case 0x49: {
+		bool ran = s->eng.run;
+
+		if (m->len >= 12) {
+			memcpy(&s->clock, m->data + 4, 8);
+			s->at = now;
+		}
+		if (!s->rough)
+			rough_time(s);
+		kg_engine_epoch(&s->eng, m->data, m->len);
+		if (ran && !s->eng.run) {
+			say(s, "the position does not fit any more, starting again");
+			s->rough = false;
+			rough_time(s);
+		}
+		if (s->epoch)
+			s->epoch(s->arg, s);
+		if (s->eng.run && s->eng.fix.valid) {   /* the clock error, as the core asks for */
+			uint8_t b[16] = { 16 };
+			uint32_t f = (uint32_t)(KG_IF + s->eng.fix.drift * FREQL1 + 0.5);
+
+			memcpy(b + 4, &s->eng.clock, 8);
+			memcpy(b + 12, &f, 4);
+			send_message(s, 0x12, b, 15);
+		}
+		if (s->eng.run != ran || now - s->sent > 0.5)
+			kg_session_list(s);
+		break;
+	}
+	}
+}
+
+bool kg_session_step(struct kg_session *s, int timeout_ms, int wake)
+{
+	struct pollfd p[2] = { { .fd = s->fd, .events = POLLIN }, { .fd = wake, .events = POLLIN } };
+	double t;
+
+	if (poll(p, wake >= 0 ? 2 : 1, timeout_ms) < 0 && errno != EINTR)
+		return false;
+	if (p[0].revents & (POLLERR | POLLHUP))
+		return false;
+	if (p[0].revents & POLLIN) {
+		uint8_t b[4096];
+		ssize_t n;
+
+		while ((n = read(s->fd, b, sizeof(b))) > 0) {
+			struct kg_msg m;
+
+			s->heard = kg_boottime();
+			kg_push(&s->ps, b, n);
+			while (kg_next(&s->ps, &m)) {
+				if (m.mid == 0x3d && !s->ready && m.len == 13)
+					send_message(s, 0x07, "\1\0\x84\xff", 4);
+				message(s, &m);
+			}
+		}
+	}
+	t = kg_boottime();
+	if (t - s->heard > (s->ready ? 10 : 3)) {
+		say(s, "the core is silent");
+		return false;
+	}
+	return true;
+}
+
+/* ---- orbits: RINEX, the usual exchange format, so public files work too ---- */
+bool kg_orbits_save(const struct kg_nav *n, const char *path)
+{
+	char tmp[300];
+	rnxopt_t o = { 0 };
+	FILE *f;
+
+	snprintf(tmp, sizeof(tmp), "%s.new", path);
+	f = fopen(tmp, "w");
+	if (!f)
+		return false;
+	o.rnxver = 304;
+	o.navsys = SYS_GPS | SYS_GLO | SYS_CMP;
+	strcpy(o.prog, "kgnss");
+	outrnxnavh(f, &o, &n->nav);
+	for (int i = 0; i < n->nav.n; i++)
+		if (n->nav.eph[i].sat)
+			outrnxnavb(f, &o, &n->nav.eph[i]);
+	for (int i = 0; i < n->nav.ng; i++)
+		if (n->nav.geph[i].sat)
+			outrnxgnavb(f, &o, &n->nav.geph[i]);
+	if (fclose(f))
+		return false;
+	return !rename(tmp, path);
+}
+
+int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
+{
+	nav_t *all = calloc(1, sizeof(*all));
+	int used = 0;
+
+	if (!all)
+		return 0;
+	readrnx(path, 1, "", NULL, all, NULL);
+	for (int i = 0; i < all->n; i++) {
+		int sys = satsys(all->eph[i].sat, NULL);
+		eph_t *o = &n->nav.eph[all->eph[i].sat - 1];
+
+		if ((sys == SYS_GPS || sys == SYS_CMP) && fabs(timediff(all->eph[i].toe, now)) < 4 * 3600 &&
+		    (!o->sat || fabs(timediff(all->eph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
+			used += !o->sat;
+			*o = all->eph[i];
+		}
+	}
+	for (int i = 0; i < all->ng; i++) {
+		int prn;
+		geph_t *o;
+
+		satsys(all->geph[i].sat, &prn);
+		o = &n->nav.geph[prn - 1];
+		if (fabs(timediff(all->geph[i].toe, now)) < 3600 &&
+		    (!o->sat || fabs(timediff(all->geph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
+			used += !o->sat;
+			*o = all->geph[i];
+		}
+	}
+	if (norm(all->ion_gps, 8) > 0)
+		memcpy(n->nav.ion_gps, all->ion_gps, sizeof(all->ion_gps));
+	freenav(all, 0xff);
+	free(all);
+	return used;
+}

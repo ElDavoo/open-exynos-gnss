@@ -1,0 +1,12 @@
+out/
+nav/
+ghidra/
+proto/
+gpsd-*.txt
+/live.sh
+/record.sh
+/outside.sh
+/replay.sh
+/eval.sh
+__pycache__/
+*.bin

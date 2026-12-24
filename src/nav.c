@@ -1,0 +1,297 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Collects the words of the navigation messages and gives complete data sets to RTKLIB.
+ *
+ * Indoors, whole subframes are rare. The orbit data repeats every 30 seconds, so words are collected one by one. A word of
+ * noise passes the parity check in 1 of 64 cases, so a single word only counts when it has come twice.
+ */
+#include "kgnss.h"
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint32_t get32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+
+void kg_nav_init(struct kg_nav *n)
+{
+	memset(n, 0, sizeof(*n));
+	n->nav.eph = calloc(MAXSAT, sizeof(eph_t));
+	n->nav.geph = calloc(NSATGLO, sizeof(geph_t));
+	n->nav.n = n->nav.nmax = MAXSAT;
+	n->nav.ng = n->nav.ngmax = NSATGLO;
+}
+void kg_nav_free(struct kg_nav *n)
+{
+	free(n->nav.eph);
+	free(n->nav.geph);
+	memset(n, 0, sizeof(*n));
+}
+
+int kg_sat(const struct kg_nav *n, int num)
+{
+	if (num >= 1 && num <= 32)
+		return satno(SYS_GPS, num);
+	if (num >= 70 && num <= 83)
+		return n->glo_slot[num - 70] ? satno(SYS_GLO, n->glo_slot[num - 70]) : 0;
+	if (num >= 139 && num < 193)
+		return satno(SYS_CMP, num - 138);
+	return 0;
+}
+int kg_num(const struct kg_nav *n, int sat)
+{
+	int prn, sys = satsys(sat, &prn);
+
+	if (sys == SYS_GPS)
+		return prn;
+	if (sys == SYS_CMP)
+		return prn + 138;
+	if (sys == SYS_GLO && n->nav.geph[prn - 1].sat)
+		return n->nav.geph[prn - 1].frq + 77;
+	return 0;
+}
+void kg_glo_slots(struct kg_nav *n, gtime_t t, const double *pos)
+{
+	for (int i = 0; i < NSATGLO; i++) {
+		const geph_t *g = &n->nav.geph[i];
+		double rs[3], dts, var, los[3], azel[2], llh[3];
+
+		if (!g->sat || g->frq < -7 || g->frq > 6 || !kg_orbit(n, g->sat, t))
+			continue;
+		geph2pos(t, g, rs, &dts, &var);
+		if (geodist(rs, pos, los) <= 0)
+			continue;
+		ecef2pos(pos, llh);
+		if (satazel(llh, los, azel) > 0)
+			n->glo_slot[g->frq + 7] = i + 1;
+		else if (n->glo_slot[g->frq + 7] == i + 1)
+			n->glo_slot[g->frq + 7] = 0;
+	}
+}
+bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t)
+{
+	int prn, sys = satsys(sat, &prn);
+
+	if (!sys)
+		return false;
+	if (sys == SYS_GLO)
+		return n->nav.geph[prn - 1].sat && fabs(timediff(n->nav.geph[prn - 1].toe, t)) < MAXDTOE_GLO;
+	return n->nav.eph[sat - 1].sat && fabs(timediff(n->nav.eph[sat - 1].toe, t)) < (sys == SYS_CMP ? MAXDTOE_CMP : MAXDTOE);
+}
+
+static bool collect(struct kg_words *s, const uint32_t *w, unsigned ok)
+{
+	if (ok == 0x3ff) {
+		memcpy(s->w, w, sizeof(s->w));
+		s->have = s->sure = ok;
+		return true;
+	}
+	for (int i = 0; i < 10; i++) {
+		unsigned b = 1u << i;
+
+		if (!(ok & b))
+			continue;
+		if (s->have & b && s->w[i] == w[i]) {
+			s->sure |= b;
+		} else if (!(s->sure & b)) {
+			s->w[i] = w[i];
+			s->have |= b;
+		} else {                        /* perhaps noise, perhaps a new data set: needs its proof again */
+			s->sure &= ~b;
+			s->w[i] = w[i];
+		}
+	}
+	return (s->sure & 0x3fc) == 0x3fc;      /* the first two words change with every message: see the callers */
+}
+
+/* ---- GPS ---- */
+static bool gps_word(uint32_t w, uint32_t *data)
+{
+	static const uint32_t mask[6] = { 0xec7cd2, 0x763e69, 0xbb1f34, 0x5d8f9a, 0xaec7cd, 0x2dea27 };
+	unsigned d29 = w >> 31, d30 = w >> 30 & 1, par = 0;
+	uint32_t d = w >> 6 & 0xffffff;
+
+	if (d30)
+		d ^= 0xffffff;
+	for (int i = 0; i < 6; i++)
+		par = par << 1 | ((i == 0 || i == 2 || i == 5 ? d29 : d30) ^ (__builtin_popcount(d & mask[i]) & 1));
+	*data = d;
+	return par == (w & 63);
+}
+static int gps_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, unsigned valid, gtime_t now)
+{
+	struct kg_words *s = n->gps[prn - 1];
+	uint8_t buf[150] = { 0 };
+	double ion[8], utc[8];
+	uint32_t d[10] = { 0 };
+	unsigned ok = 0;
+	eph_t eph = { 0 };
+	int sat = satno(SYS_GPS, prn);
+
+	if (sub < 1 || sub > 5)
+		return 0;
+	for (int i = 0; i < 10; i++)
+		if (valid >> i & 1 && w[i] != 0x01010101 && gps_word(w[i], &d[i]))
+			ok |= 1u << i;
+	if ((ok & 1 && d[0] >> 16 != 0x8b) || (ok & 2 && (int)(d[1] >> 2 & 7) != sub))
+		ok = 0;
+	if (ok == 0x3ff) n->good++; else n->bad++;
+	if (sub == 5 || (sub == 4 && ok != 0x3ff) || !collect(&s[sub - 1], d, ok))
+		return 0;
+	for (int f = 0; f < 4; f++)
+		for (int i = 0; i < 10; i++)
+			setbitu(buf, 240 * f + 24 * i, 24, s[f].w[i]);
+	if (sub == 4) {                         /* page 18: ionosphere and leap seconds */
+		if (decode_frame(buf, SYS_GPS, NULL, NULL, ion, utc)) {
+			memcpy(n->nav.ion_gps, ion, sizeof(ion));
+			memcpy(n->nav.utc_gps, utc, sizeof(utc));
+		}
+		return 0;
+	}
+	for (int f = 0; f < 3; f++) {
+		if ((s[f].sure & 0x3fc) != 0x3fc)
+			return 0;
+		setbitu(buf, 240 * f + 24 + 19, 3, f + 1);      /* its word may be missing */
+	}
+	{                                       /* RTKLIB takes the week from the time of the first message */
+		int week;
+		double tow = time2gpst(now, &week);
+
+		if (!(s[0].sure & 2))
+			setbitu(buf, 24, 17, (uint32_t)(tow / 6));
+	}
+	if (!decode_frame(buf, SYS_GPS, &eph, NULL, NULL, NULL) || fabs(timediff(eph.toe, now)) > 4 * 3600 || eph.e > 0.1 ||
+	    fabs(sqrt(eph.A) - 5153.6) > 60 || (n->nav.eph[sat - 1].sat && n->nav.eph[sat - 1].iode == eph.iode &&
+	    timediff(n->nav.eph[sat - 1].toe, eph.toe) == 0))
+		return 0;
+	eph.sat = sat;
+	n->nav.eph[sat - 1] = eph;
+	return sat;
+}
+
+/* ---- BeiDou, D1 message ---- */
+static bool bch(uint32_t *c)                    /* BCH(15,11), x^4 + x + 1 */
+{
+	unsigned s = 0;
+
+	for (int i = 14; i >= 0; i--) {
+		s = s << 1 | (*c >> i & 1);
+		if (s & 16)
+			s ^= 0x13;
+	}
+	return !s;
+}
+static bool bds_word(int i, uint32_t w, uint32_t *data) /* data as RTKLIB wants it: 30 bits, information first */
+{
+	uint32_t a = 0, b = 0;
+
+	if (i == 0) {
+		b = w & 0x7fff;
+		*data = w;
+		return bch(&b) && w >> 19 == 0x712;
+	}
+	for (int k = 14; k >= 0; k--) {         /* two code words, bit by bit */
+		a = a << 1 | (w >> (2 * k + 1) & 1);
+		b = b << 1 | (w >> (2 * k) & 1);
+	}
+	*data = a >> 4 << 19 | b >> 4 << 8;
+	return bch(&a) && bch(&b);
+}
+static int bds_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, unsigned valid, gtime_t now)
+{
+	struct kg_words *s;
+	uint8_t buf[38 * 5] = { 0 };
+	uint32_t d[10] = { 0 };
+	unsigned ok = 0;
+	eph_t eph = { 0 };
+	int sat = satno(SYS_CMP, prn);
+
+	if (!sat || prn < 6 || prn > MAXPRNCMP || sub < 1 || sub > 3)   /* the geostationary ones send D2 */
+		return 0;
+	s = n->bds[prn - 1];
+	for (int i = 0; i < 10; i++)
+		if (valid >> i & 1 && w[i] != 0x01010101 && bds_word(i, w[i] & 0x3fffffff, &d[i]))
+			ok |= 1u << i;
+	if (ok & 1 && (int)(d[0] >> 12 & 7) != sub)
+		ok = 0;
+	if (ok == 0x3ff) n->good++; else n->bad++;
+	d[1] &= 0x3ffff;                        /* without the time, which RTKLIB gets from us below */
+	collect(&s[sub - 1], d, ok);
+	for (int f = 0; f < 3; f++) {
+		int sow = (int)floor(time2bdt(gpst2bdt(now), NULL) / 30) * 30 + 6 * f;
+
+		if ((s[f].sure & 0x3fe) != 0x3fe)
+			return 0;
+		for (int i = 1; i < 10; i++)
+			setbitu(buf, 304 * f + 30 * i, 30, s[f].w[i]);
+		setbitu(buf, 304 * f + 15, 3, f + 1);
+		setbitu(buf, 304 * f + 18, 8, sow >> 12);
+		setbitu(buf, 304 * f + 30, 12, sow & 0xfff);
+	}
+	if (!decode_bds_d1(buf, &eph, NULL, NULL) || fabs(timediff(eph.toe, now)) > 4 * 3600 || eph.e > 0.1 || eph.A < 2.5e7 || eph.A > 4.4e7 ||
+	    (n->nav.eph[sat - 1].sat && timediff(n->nav.eph[sat - 1].toe, eph.toe) == 0))
+		return 0;
+	eph.sat = sat;
+	n->nav.eph[sat - 1] = eph;
+	return sat;
+}
+
+/* ---- GLONASS ---- */
+static void glo_bits(uint8_t *buf, const uint32_t *w)
+{
+	for (int i = 0; i < 4; i++)
+		setbitu(buf, 25 * i, i < 3 ? 25 : 10, i < 3 ? w[i] : w[i] >> 15);
+}
+static int glo_message(struct kg_nav *n, int num, int str, const uint32_t *w, unsigned valid, double t, gtime_t now)
+{
+	uint8_t one[12] = { 0 }, buf[40] = { 0 };
+	int k = num - 70, prn;
+	geph_t g = { 0 };
+
+	if (str < 1 || str > 4 || (valid & 15) != 15)
+		return 0;
+	glo_bits(one, w);
+	if (!test_glostr(one) || (int)getbitu(one, 1, 4) != str) {
+		n->bad++;
+		return 0;
+	}
+	n->good++;
+	memcpy(n->glo[k][str - 1], w, 16);
+	n->glo_t[k][str - 1] = t - 2 * str;
+	for (int s = 0; s < 4; s++) {
+		if (!n->glo_t[k][s] || fabs(n->glo_t[k][s] - n->glo_t[k][str - 1]) > 0.5)
+			return 0;                       /* all four strings of the same half minute */
+		memset(one, 0, sizeof(one));
+		glo_bits(one, n->glo[k][s]);
+		memcpy(buf + 10 * s, one, 10);
+	}
+	g.tof = now;
+	if (!decode_glostr(buf, &g, NULL) || satsys(g.sat, &prn) != SYS_GLO || fabs(norm(g.pos, 3) - 2.551e7) > 3e5)
+		return 0;
+	g.frq = num - 77;
+	n->glo_slot[k] = prn;
+	if (n->nav.geph[prn - 1].sat && timediff(n->nav.geph[prn - 1].toe, g.toe) == 0)
+		return 0;
+	n->nav.geph[prn - 1] = g;
+	return g.sat;
+}
+
+int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now)
+{
+	uint8_t b[64] = { 0 };
+	uint32_t w[10];
+	int num;
+
+	if (len < 16)
+		return 0;
+	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));        /* zeros at the end are not sent */
+	for (int i = 0; i < 10; i++)
+		w[i] = get32(b + 16 + 4 * i);
+	num = b[4];
+	if (num >= 1 && num <= 32)
+		return gps_message(n, num, b[5], w, b[6] | b[7] << 8, now);
+	if (num >= 70 && num <= 83)
+		return glo_message(n, num, b[5], w, b[6] | b[7] << 8, get32(b + 12) * 0.01, now);
+	if (num >= 139 && num < 193)
+		return bds_message(n, num - 138, b[5], w, b[6] | b[7] << 8, now);
+	return 0;
+}

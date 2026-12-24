@@ -1,0 +1,20 @@
+# Keeps orbits.rnx on the branch "orbits" up to date: a small file that Android downloads by itself for a fast first position
+name: orbits
+on:
+  schedule: [{ cron: '7,37 * * * *' }]
+  workflow_dispatch:
+permissions: { contents: write }
+concurrency: orbits
+jobs:
+  orbits:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -I scripts/fetch-orbits.py /tmp/orbits.rnx
+      - run: |
+          git checkout -q --orphan orbits && git rm -rfq --cached . && git clean -fdxq
+          cp /tmp/orbits.rnx .
+          printf 'Current broadcast orbits of GPS, GLONASS and BeiDou, refreshed every half hour.\nSource: International GNSS Service (IGS), BKG data centre.\n' > README.md
+          git add orbits.rnx README.md
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm 'Current orbits'
+          git push -qf origin orbits

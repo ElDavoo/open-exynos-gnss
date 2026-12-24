@@ -1,0 +1,102 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Open host software for Samsung's K140 "KEPLER" GNSS core (Exynos 7870).
+ * The protocol is described in PROTOCOL.md; orbits and atmosphere come from RTKLIB.
+ */
+#ifndef KGNSS_H
+#define KGNSS_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "rtklib.h"
+
+#define KG_TICK 16369000.0              /* receiver clock, Hz */
+#define KG_NCO (KG_TICK / 34359738368.0) /* unit of the frequency values, Hz */
+#define KG_IF 96250.0                   /* frequency value without Doppler and clock error, Hz */
+#define KG_MAXMEAS 40
+
+/* ---- frames (betp.c) ---- */
+struct kg_parser { uint8_t buf[16384]; size_t len, done; };      /* done: size of the message returned last */
+struct kg_msg { uint16_t proto, mid; const uint8_t *data; size_t len; };
+uint32_t kg_crc32(const uint8_t *p, size_t n);
+size_t kg_frame(uint8_t *out, size_t cap, uint16_t mid, const void *data, size_t len);
+void kg_push(struct kg_parser *p, const uint8_t *d, size_t n);
+bool kg_next(struct kg_parser *p, struct kg_msg *m);    /* the message stays valid until the next call */
+
+/* ---- navigation data (nav.c) ---- */
+struct kg_words { uint32_t w[10]; uint16_t have, sure; };
+struct kg_nav {
+	nav_t nav;                      /* one orbit per satellite: eph[sat - 1], geph[slot - 1] */
+	struct kg_words gps[NSATGPS][5], bds[MAXPRNCMP][3];
+	uint32_t glo[14][4][4];
+	double glo_t[14][4];
+	int glo_slot[14];               /* satellite of a frequency channel, 0 = unknown */
+	unsigned good, bad;
+};
+void kg_nav_init(struct kg_nav *n);
+void kg_nav_free(struct kg_nav *n);
+/* one 0x51 message; now: about the current time. Returns the satellite (RTKLIB number) with a new orbit, or 0 */
+int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now);
+int kg_sat(const struct kg_nav *n, int num);            /* number of the core -> RTKLIB, 0 = unknown */
+int kg_num(const struct kg_nav *n, int sat);            /* RTKLIB -> number of the core */
+/* two satellites share a GLONASS channel, on opposite sides of the Earth: find the visible one */
+void kg_glo_slots(struct kg_nav *n, gtime_t t, const double *pos);
+bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t);      /* is there a usable orbit? */
+
+/* ---- position (engine.c) ---- */
+struct kg_meas {
+	int num, sat;
+	uint16_t flags;
+	double ttx, trx;                /* satellite time as sent; receiver time relative to the epoch; s */
+	double freq, cn0;               /* Doppler including the clock error, Hz; dB-Hz */
+	double cycles;                  /* carrier wavelengths to add for precise changes */
+	double az, el;                  /* degrees; el < -90: unknown */
+	double res, sg;                 /* difference to the filter, and what is expected; m */
+	double rr, rs;                  /* range rate left over if the tablet stands still, and what is expected; m/s */
+	bool used;
+};
+struct kg_fix {
+	bool valid;
+	gtime_t time;                   /* GPS time */
+	double lat, lon, alt;           /* degrees, m above the ellipsoid */
+	double ve, vn, vu;
+	double hacc, vacc, sacc;        /* 68 % */
+	double drift;                   /* clock error, relative */
+	int used;
+};
+enum { X_P, X_V = 3, X_B = 6, X_D, X_G, X_C, X_M, KG_SLOTS = 32, KG_NX = X_M + KG_SLOTS };
+/* what the filter remembers of a satellite; its error by echoes is the state X_M + slot */
+struct kg_slot { int sat; double seen, range; int shift; };
+struct kg_engine {
+	struct kg_nav nav;
+	struct kg_meas meas[KG_MAXMEAS];
+	int nmeas;
+	uint64_t clock;                 /* of the epoch, ticks */
+	bool run;                       /* the filter runs */
+	double x[KG_NX], P[KG_NX][KG_NX];
+	uint64_t t0;                    /* the clock and the GPS time that the clock error counts from */
+	gtime_t g0;
+	double prev, last;              /* time of this epoch and the one before, s since t0 */
+	struct kg_slot slot[KG_SLOTS];
+	double sa[4][4], sb[4];         /* velocity and clock error from the last seconds alone, to detect standing still */
+	bool still;
+	int bad, epochs, since;
+	struct kg_fix fix;
+	double tunc;                    /* before the first position: uncertainty of the time, s */
+	double coff, cunc;              /* and of the clock: relative error, Hz at the GPS frequency */
+	bool hinted;                    /* position from outside */
+	double hint[3], hint_unc;
+};
+void kg_engine_init(struct kg_engine *e);
+void kg_engine_free(struct kg_engine *e);
+void kg_set_time(struct kg_engine *e, uint64_t clock, gtime_t t);       /* a rough time from the system */
+void kg_set_position(struct kg_engine *e, double lat, double lon, double alt, double unc);
+bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len);        /* one 0x49 message; true: new position */
+/* a satellite seen from p (ECEF): direction, delay with its clock error, frequency without that of the receiver */
+struct kg_view { int num; double az, el, delay, freq; };
+bool kg_look(const struct kg_engine *e, int sat, gtime_t t, const double *p, struct kg_view *v);
+gtime_t kg_time(const struct kg_engine *e, uint64_t clock);             /* .time == 0: unknown */
+
+/* ---- search list (list.c) ---- */
+size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *out, size_t cap);
+#endif

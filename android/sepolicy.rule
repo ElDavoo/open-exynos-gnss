@@ -1,0 +1,5 @@
+# the GPS service drives the GNSS core itself: no daemon
+allow hal_gnss_default gnss_device chr_file { read write open getattr ioctl }
+allow hal_gnss_default vendor_firmware_file dir search
+allow hal_gnss_default vendor_firmware_file file { read open getattr map }
+allow hal_gnss_default gps_vendor_data_file file { rename unlink }

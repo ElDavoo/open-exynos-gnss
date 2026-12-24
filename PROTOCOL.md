@@ -1,0 +1,109 @@
+# Samsung K140 "KEPLER" GNSS core (Exynos 7870): host protocol
+
+Written from recordings of the traffic on an SM-T585, from the text messages of the chip's own firmware (`K140_TRK_RAM_4.0.28.a2`), and from a disassembly of the vendor's `gpsd`, which was only used to understand the messages. Numbers are little endian. "Tick" is one period of the receiver clock, nominal 16.369 MHz.
+
+The core only searches, tracks and measures. **The host calculates the position**, decodes the orbits and tells the core what to search for.
+
+## Starting the core (`/dev/gnss_ipc`)
+
+The modem has to be running: it owns the radio chip.
+
+1. Reset (`GNSS_IOCTL_RESET`).
+2. Boot commands (`GNSS_IOCTL_REQ_BCMD`: flags, command, parameter 1, parameter 2): `0x21`, then `0x22`, which returns the chip id `0x03440411`. Command 5 reads a word of the core's memory, command 6 writes one.
+3. Load the firmware: `0x2a350` bytes at 0. The 512 bytes from offset 4 are settings (26 MHz clock, its error in ppb, 96250 Hz, 1023, ...). The vendor program changes three of the defaults: 0x10 = `0x3ff`, 0x50 = `0x203b`, 0x1b4 = `0x16`.
+4. Command 1 with flags 4 and parameters `0x50000000`, `0x2a350` starts it.
+5. After about 10 ms the core sends `0x34` and `0x3d`. Send `0x2b` and `0x07`. After about 0.1 s it reports the version (`0x4d`), then `0x4e`: ready. Send the first search list.
+
+## Frames ("BETP")
+
+`a0 a3`, u16 length, u16 protocol (5; bit 15: with checksum), u16 message, payload, CRC-32 (IEEE, over length to payload) if bit 15 is set, `b0 b3`. The host has to send the checksum; the core does not.
+
+## Core to host
+
+| Message | Content |
+|---|---|
+| `0x34` | power status: u32 size, u32 32768 Hz counter, u32 0, u64 clock (ticks), u32 state, u16. The clock here connects the core's time to the host's |
+| `0x3d` | calibration and noise values, for information |
+| `0x3e` | log text from byte 16 |
+| `0x49` | measurements, once per second |
+| `0x4d` | version text |
+| `0x4e` | ready |
+| `0x51` | navigation data |
+| `0x52` | 9 bytes, once per second |
+
+### `0x49` measurements
+
+u16 full size (`0x15d0`), u16 0, then a structure whose trailing zeros are not sent: u32 clock, u32 clock high, u32 count (low byte), records of 116 bytes:
+
+| Offset | Type | Meaning |
+|---|---|---|
+| 0x00 | u8 | satellite, see below |
+| 0x02 | u16 | flags: 0x01 tracked, 0x20 satellite time known, 0x200 carrier locked |
+| 0x04 | u32 | clock at the time of the measurement, ticks |
+| 0x08 | u32 | bits 0-6: fraction of a tick in 1/128 |
+| 0x10 | s64 | carrier phase |
+| 0x18 | s32 | intermediate frequency in 16.369 MHz / 2^35: Doppler = 96250 Hz + clock error * carrier frequency - value |
+| 0x1e | u8 | satellite time: milliseconds, 0-19 |
+| 0x20 | u32 | satellite time in 20 ms: GPS week time, BeiDou week time, GLONASS day time (Moscow) |
+| 0x24 | s32 | carrier wavelengths to add to the pseudorange. The sum is offset by an unknown constant, but its changes per second have a noise of 0.4 m at 24 dB-Hz and 1 to 3 m at 15 to 18 dB-Hz, instead of 5 to 10 m |
+| 0x28 | s32 | the same in 1/1024 |
+| 0x42 | u16 x n | signal strength in 0.1 dB-Hz, newest first |
+
+Pseudorange = c * (time of the measurement - satellite time). Compared with public orbits this is right within 10 to 15 m (one sigma, at a window).
+
+### `0x51` navigation data
+
+u32 size, u8 satellite, u8 subframe or string, u16 one bit per valid word, u32, u32 time in 20 ms (GLONASS: 10 ms), then ten u32 words, then flags. `0x01010101` marks a missing word.
+
+- GPS: 30 bits, with the last two bits of the word before in bits 31 and 30, as the parity needs them.
+- GLONASS: 85 bits in words of 25, 25, 25 and 10 bits; the last one is shifted left by 15.
+- BeiDou: 30 bits as transmitted.
+
+### Satellite numbers
+
+| Number | Satellite |
+|---|---|
+| 1-32 | GPS |
+| 70-83 | GLONASS **frequency channel** + 77 (channels -7 to 6). The satellite itself is only known from its navigation data |
+| 120-138 | SBAS |
+| 139-175 | BeiDou + 138 |
+| 193, 194 | QZSS |
+
+## Host to core
+
+| Message | Content |
+|---|---|
+| `0x07` | `01 00 84 ff`: log settings |
+| `0x2b` | `03 00 00 00 01 00 01` |
+| `0x12` | u32 16, u64 clock, u32 clock offset in Hz (15 bytes sent): the frequency error found by the position solution |
+| `0x13` | search list |
+
+### `0x13` search list
+
+Header (76 bytes): u32 size of the rest without the list (`0x9a8`), u8 sequence, u8, u16 flags (0x4001 nothing known, 0x7001 or more: position known), satellite masks: u32 GPS 1-32, u32 GLONASS from 70, u32 QZSS from 193, u32 SBAS from 120, u32, u32, u32 0x1f: BeiDou 139-143, u32 BeiDou from 144.
+
+Then entries of 48 bytes. All start with the u64 clock they are valid for.
+
+1. The clock: u32 GPS time of week, u32 nanoseconds, u32 GPS week, u32 0x3b, u32 0, u32 time uncertainty, u32 0x1ff, u32 clock offset in Hz (96250 = nothing known), u32 0xf63, u32 0x31c10648.
+2. Satellite 0, the default search: as below, with +-8456 Hz.
+3. One per satellite:
+
+| Offset | Type | Meaning |
+|---|---|---|
+| 0x08 | u8 | satellite |
+| 0x09 | u8 | 1: position in the code is known, 2: search |
+| 0x0a | u16 | 1: search everything (the rest is zero), 3: with a prediction |
+| 0x0c | u32 | expected satellite time in 20 ms |
+| 0x10 | u32 | position within the millisecond, in 2^-21 ms |
+| 0x14 | u32 | uncertainty of the time in ms: 0 when known, 10, or 2510 with a time from the system |
+| 0x18 | u16 | milliseconds, 0-19 |
+| 0x1a | u16 | uncertainty in ms, 0 or 10 |
+| 0x1c | u32 | expected intermediate frequency in 16.369 MHz / 2^35: 96250 Hz + clock error - Doppler |
+| 0x20 | u32 | its uncertainty, same unit: about 55 Hz when known, 1100 Hz for a search |
+| 0x24 | u32 | flags: 1 with a known position, 0x200 for a search |
+| 0x28 | u8, u8 | direction / 2, elevation in degrees |
+| 0x2a | u16 | 4 above 15 degrees, else 3 |
+
+Zeros at the end of the message are not sent, so the last entry is shorter.
+
+The names of the framing (BETP, SiRF) also appear in the open service [kepler-gnssd](https://github.com/Trijal08/exynos-modem) for the newer core in the Pixel 9. That core calculates the position itself and uses other messages.
