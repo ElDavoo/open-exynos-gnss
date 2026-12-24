@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "zones.h"
+
 #define DEVICE "/dev/gnss_ipc"
 #define IOC_RESET _IO('K', 0)
 #define IOC_LOAD _IO('K', 1)
@@ -93,6 +95,7 @@ bool kg_session_start(struct kg_session *s)
 	s->eng.run = false;
 	s->eng.g0.time = 0;
 	s->eng.tunc = 1e9;
+	s->eng.guess_unc = 0;
 	if (s->fd < 0 && (s->fd = open(DEVICE, O_RDWR | O_CLOEXEC)) < 0) {
 		say(s, "%s: %s", DEVICE, strerror(errno));
 		return false;
@@ -319,4 +322,14 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 	freenav(all, 0xff);
 	free(all);
 	return used;
+}
+
+bool kg_hint_zone(struct kg_engine *e, const char *zone)
+{
+	for (size_t i = 0; zone && i < sizeof(zones) / sizeof(*zones); i++)
+		if (!strcmp(zones[i].name, zone)) {
+			kg_set_position(e, zones[i].lat, zones[i].lon, 100, 800e3);
+			return true;
+		}
+	return false;
 }

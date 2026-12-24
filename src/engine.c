@@ -25,6 +25,14 @@ void kg_engine_free(struct kg_engine *e)
 	kg_nav_free(&e->nav);
 }
 
+const double *kg_where(const struct kg_engine *e, double *unc)
+{
+	bool guess = e->guess_unc > 0 && (!e->hinted || e->guess_unc < e->hint_unc);
+
+	*unc = e->run ? 0 : guess ? e->guess_unc : e->hinted ? e->hint_unc : 0;
+	return e->run ? e->x : guess ? e->guess : e->hinted ? e->hint : NULL;
+}
+
 gtime_t kg_time(const struct kg_engine *e, uint64_t clock)
 {
 	gtime_t none = { 0 };
@@ -49,6 +57,7 @@ void kg_set_position(struct kg_engine *e, double lat, double lon, double alt, do
 	pos2ecef(p, e->hint);
 	e->hint_unc = unc;
 	e->hinted = true;
+	e->guess_unc = 0;
 }
 
 /* the GPS time at which a satellite sent, from its own time and a rough GPS time */
@@ -184,7 +193,7 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 			res[i] = v / sg;
 			used++;
 		}
-		if (used < (e->hinted ? 3 : 4))
+		if (used < (e->hinted ? 2 : 4))
 			return false;
 		memset(h, 0, sizeof(h)); h[4] = 1; ADD(GLO_BIAS - x[4], BIAS_SIGMA);
 		memset(h, 0, sizeof(h)); h[5] = 1; ADD(BDS_BIAS - x[5], BIAS_SIGMA);
@@ -241,6 +250,8 @@ static bool start(struct kg_engine *e, const obsd_t *obs, int n, gtime_t t)
 		if (!first_solution(e, obs, n, skip, x, P, &worst, &who))
 			return false;
 	}
+	e->guess_unc = 2 * sqrt(P[0] + P[7] + P[14]) + 500;
+	memcpy(e->guess, x, sizeof(e->guess));
 	if (P[0] + P[7] + P[14] > SQ(200))
 		return false;
 	memset(e->x, 0, sizeof(e->x));
@@ -515,7 +526,8 @@ static void publish(struct kg_engine *e, int used)
 /* Before the first position: one satellite gives the time, and with a rough position a good one, and the error of the clock */
 static void first_satellite(struct kg_engine *e, gtime_t t)
 {
-	const double *p = e->hinted && e->hint_unc < 50e3 ? e->hint : NULL;
+	double unc;
+	const double *p = kg_where(e, &unc);
 	const struct kg_meas *m = NULL;
 	struct kg_view v;
 	double delay = 0.077;
@@ -528,9 +540,11 @@ static void first_satellite(struct kg_engine *e, gtime_t t)
 	e->tunc = 0.01;
 	if (p && m->sat && kg_look(e, m->sat, t, p, &v)) {
 		delay = v.delay;
-		e->tunc = e->hint_unc / CLIGHT + 1e-5;
-		e->coff = -(m->freq - v.freq) / FREQL1;
-		e->cunc = 30 + e->hint_unc * 2e-3;
+		e->tunc = fmin(unc / CLIGHT + 1e-5, 0.01);
+		if (30 + unc * 1e-3 < e->cunc) {
+			e->coff = -(m->freq - v.freq) / FREQL1;
+			e->cunc = 30 + unc * 1e-3;
+		}
 	}
 	/* arrival at the clock e->clock + trx */
 	e->t0 = e->clock;
@@ -549,8 +563,13 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 		return false;
 	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));        /* zeros at the end are not sent */
 	e->clock = get32(b + 4) | (uint64_t)get32(b + 8) << 32;
-	if (e->g0.time && (e->run || e->hinted) && e->epochs % 30 == 0)
-		kg_glo_slots(&e->nav, kg_time(e, e->clock), e->run ? e->x : e->hint);
+	if (e->g0.time && e->epochs % 10 == 0) {
+		double unc;
+		const double *p = kg_where(e, &unc);
+
+		if (p)
+			kg_glo_slots(&e->nav, kg_time(e, e->clock), p);
+	}
 	read_measurements(e, b + 16, b[12] > KG_MAXMEAS ? KG_MAXMEAS : b[12]);
 	e->epochs++;
 	e->fix.valid = false;
@@ -566,7 +585,7 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 				break;
 			}
 		n = observations(e, t, obs, who);
-		if (n < 3 || !start(e, obs, n, t)) {
+		if (n < 2 || !start(e, obs, n, t)) {
 			first_satellite(e, t);
 			return false;
 		}
@@ -583,6 +602,7 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 	used = n ? filter_epoch(e, obs, who, n) : 0;
 	if (e->bad >= 5) {
 		e->run = false;
+		e->guess_unc = 0;
 		e->tunc = 2.5;
 		e->coff = e->x[X_D] / CLIGHT;
 		e->cunc = 300;

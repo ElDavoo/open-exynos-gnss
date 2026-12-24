@@ -108,7 +108,7 @@ static void session(const char *name, const char *rnx, gtime_t t, double lat, do
 	xyz2enu(pos, E);
 	matmul("TN", 3, 1, 3, E, ve, v);
 	if (hint)
-		kg_set_position(&e, lat + 0.05, lon - 0.05, 0, 8000);
+		kg_set_position(&e, lat + 4, lon - 5, 0, 800e3);
 	kg_set_time(&e, 1000, timeadd(t, 0.7));          /* the system clock is 0.7 s wrong */
 	for (int i = 0; i < 120; i++) {
 		uint64_t clock = 1000 + (uint64_t)(i * KG_TICK * (1 - 0.4e-6));

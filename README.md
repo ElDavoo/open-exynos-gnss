@@ -17,7 +17,8 @@ The **firmware of the core itself is still Samsung's**. It is not included: `scr
 
 Tested on one SM-T585, indoors at a window, in December 2026:
 
-- First position 24 and 29 seconds after the start, with downloaded orbits and a rough location, in two live runs
+- First position 8 to 29 seconds after the start with downloaded orbits and a rough location, in four live runs
+- Without any location, the time zone of the device serves as a hint: 13 and 67 seconds in two live runs
 - Up to 16 satellites tracked and 13 used at the same time
 - Replayed recordings, median distance to a reference position averaged from all measurements: 12.6, 14.5 and 10.4 m. Samsung's software in the same recordings: 4.1, 27.0 and 9.1 m
 - Runs in Android's GNSS service with SELinux enforcing, with 7 MB of memory for the whole service

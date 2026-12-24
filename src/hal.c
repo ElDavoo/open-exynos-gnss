@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
 #include "session.h"
@@ -78,15 +79,21 @@ static void load(void)
 
 	if (t.time)
 		LOG("%d saved orbits are still good", kg_orbits_load(&s.eng.nav, ORBITS, t));
-	if (!f)
-		return;
-	if (fscanf(f, "%lf %lf %lf %lf %lld", &lat, &lon, &alt, &coff, &when) == 5) {
+	if (f && fscanf(f, "%lf %lf %lf %lf %lld", &lat, &lon, &alt, &coff, &when) == 5) {
 		s.eng.coff = coff;
 		s.eng.cunc = 800;
 		if (!s.eng.hinted)              /* it may have travelled: 100 km/h, at least 3 km */
 			kg_set_position(&s.eng, lat, lon, alt, fmin(3000 + 28.0 * fmax(0, (double)(t.time - when)), 5e6));
 	}
-	fclose(f);
+	if (f)
+		fclose(f);
+	if (!s.eng.hinted) {
+		char zone[PROP_VALUE_MAX] = "";
+
+		__system_property_get("persist.sys.timezone", zone);
+		if (kg_hint_zone(&s.eng, zone))
+			LOG("rough position from the time zone %s", zone);
+	}
 }
 static void save(void)
 {
@@ -124,6 +131,8 @@ static void epoch(void *a, struct kg_session *k)
 	GnssSvStatus sv = { .size = sizeof(sv) };
 	double t = kg_boottime();
 	gtime_t near = kg_time(&k->eng, k->eng.clock);
+	double unc;
+	const double *p = kg_where(&k->eng, &unc);
 
 	(void)a;
 	for (int i = 0; i < k->eng.nmeas && sv.num_svs < GNSS_MAX_SVS; i++) {
@@ -141,7 +150,7 @@ static void epoch(void *a, struct kg_session *k)
 		else { o->constellation = GNSS_CONSTELLATION_SBAS; o->svid = m->num; }
 		if (m->sat && near.time && kg_orbit(&k->eng.nav, m->sat, near)) {
 			o->flags |= GNSS_SV_FLAGS_HAS_EPHEMERIS_DATA;
-			if ((k->eng.run || k->eng.hinted) && kg_look(&k->eng, m->sat, near, k->eng.run ? k->eng.x : k->eng.hint, &v)) {
+			if (p && unc < 1e6 && kg_look(&k->eng, m->sat, near, p, &v)) {
 				o->elevation = v.el;
 				o->azimuth = v.az;
 			}

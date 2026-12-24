@@ -30,4 +30,5 @@ void kg_session_list(struct kg_session *s);
 bool kg_orbits_save(const struct kg_nav *n, const char *path);
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now);     /* RINEX: our own, or public ones */
 double kg_boottime(void);
+bool kg_hint_zone(struct kg_engine *e, const char *zone);       /* rough position from a time zone, "Europe/Rome" */
 #endif

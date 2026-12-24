@@ -86,9 +86,12 @@ struct kg_engine {
 	double coff, cunc;              /* and of the clock: relative error, Hz at the GPS frequency */
 	bool hinted;                    /* position from outside */
 	double hint[3], hint_unc;
+	double guess[3], guess_unc;     /* the hint narrowed down by the first satellites, for the search; 0: none */
 };
 void kg_engine_init(struct kg_engine *e);
 void kg_engine_free(struct kg_engine *e);
+/* the best knowledge of the position (ECEF) and its uncertainty in m; NULL: nothing */
+const double *kg_where(const struct kg_engine *e, double *unc);
 void kg_set_time(struct kg_engine *e, uint64_t clock, gtime_t t);       /* a rough time from the system */
 void kg_set_position(struct kg_engine *e, double lat, double lon, double alt, double unc);
 bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len);        /* one 0x49 message; true: new position */

@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* kgnss: runs the core from the command line. Needs the modem started and nobody else on /dev/gnss_ipc.
- * usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY] [-c] [-w SAVE.rnx] [-q] */
+ * usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-q] */
 #include "session.h"
 #include <math.h>
 #include <stdlib.h>
@@ -36,6 +36,12 @@ static void epoch(void *a, struct kg_session *s)
 	n = snprintf(b, sizeof(b), "satellites %d, with time %d, used %d;", s->eng.nmeas, known, used);
 	for (int i = 0; i < s->eng.nmeas && n < 330; i++)
 		n += snprintf(b + n, sizeof(b) - n, " %d:%.0f%s", s->eng.meas[i].num, s->eng.meas[i].cn0, s->eng.meas[i].used ? "*" : "");
+	if (!f->valid && n < 360) {
+		double unc;
+
+		if (kg_where(&s->eng, &unc))
+			snprintf(b + n, sizeof(b) - n, " | position within %.0f km, clock %.0f Hz, time %.2g s", unc / 1000, s->eng.cunc, s->eng.tunc);
+	}
 	out(NULL, b);
 	if (f->valid) {
 		if (first < 0) {
@@ -58,7 +64,7 @@ int main(int argc, char **argv)
 	t0 = kg_boottime();
 	kg_engine_init(&s.eng);
 	if (argc < 2 || !kg_session_firmware(&s, argv[1])) {
-		fprintf(stderr, "usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY] [-c] [-w SAVE.rnx] [-q]\n");
+		fprintf(stderr, "usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-q]\n");
 		return 1;
 	}
 	for (int i = 2; i < argc; i++) {
@@ -67,6 +73,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-w") && i + 1 < argc) save = argv[++i];
 		else if (!strcmp(argv[i], "-c")) s.chat = true;
 		else if (!strcmp(argv[i], "-q")) quiet = true;
+		else if (!strcmp(argv[i], "-z") && i + 1 < argc) kg_hint_zone(&s.eng, argv[++i]);
 		else if (!strcmp(argv[i], "-p") && i + 4 < argc) kg_set_position(&s.eng, atof(argv[i + 1]), atof(argv[i + 2]), atof(argv[i + 3]), atof(argv[i + 4])), i += 4;
 	}
 	for (int tries = 0; tries < 5 && kg_boottime() - t0 < seconds; tries++) {

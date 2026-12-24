@@ -24,14 +24,17 @@ static void entry(struct out *o, uint64_t clock, int num, int state, int type)
 bool kg_look(const struct kg_engine *e, int sat, gtime_t t, const double *p, struct kg_view *v)
 {
 	double rs[6], dts[2], var, los[3], azel[2], pos[3], r, rate, freq;
+	double unc;
 	int svh, sys = satsys(sat, NULL);
 
+	kg_where(e, &unc);
 	if (!kg_orbit(&e->nav, sat, t) || !satpos(timeadd(t, -0.075), t, sat, EPHOPT_BRDC, &e->nav.nav, rs, dts, &var, &svh))
 		return false;
 	r = geodist(rs, p, los);
 	ecef2pos(p, pos);
 	satazel(pos, los, azel);
-	if (r <= 0 || azel[1] < 0)
+	/* with a position only known within hundreds of km, those just below the horizon count too */
+	if (r <= 0 || azel[1] < -fmin(unc / 111e3, 20) * D2R)
 		return false;
 	freq = sys == SYS_GLO ? FREQ1_GLO + DFRQ1_GLO * (kg_num(&e->nav, sat) - 77) : sys == SYS_CMP ? FREQ1_CMP : FREQL1;
 	rate = dot3(rs + 3, los) + OMGE / CLIGHT * (rs[4] * p[0] - rs[3] * p[1]) - CLIGHT * dts[1];
@@ -53,7 +56,9 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 	gtime_t t = kg_time(e, clock);
 	double tow = 0, clkoff = KG_IF + (e->run ? e->x[X_D] / CLIGHT : e->coff) * FREQL1, unc = e->run ? 32 : e->cunc;
 	bool fine = e->run || e->tunc < 0.05;   /* the time is good for a prediction within a data bit */
-	const double *p = e->run ? e->x : e->hinted ? e->hint : NULL;
+	double where;
+	const double *p = kg_where(e, &where);
+	double far = fmin(where * 1e-3, 4000);         /* about 1 Hz of Doppler per km */
 	uint32_t mask[8] = { 0 };
 	int n = 0, week = 0, aided;
 	size_t len;
@@ -152,10 +157,10 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 		put(&o, (uint32_t)ms, 2);
 		put(&o, exact ? 0 : 10, 2);
 		put(&o, (uint32_t)((clkoff - v[i].freq) / KG_NCO), 4);
-		put(&o, (uint32_t)((exact ? 55 : fine ? 170 + unc : 1100 + unc) / KG_NCO), 4);
+		put(&o, (uint32_t)((exact ? 55 : (fine ? 170 : 1100) + unc + far) / KG_NCO), 4);
 		put(&o, exact ? tracked[i] ? 0x10001 : 1 : fine ? 0x200 : 0x10200, 4);
 		put(&o, (uint32_t)(v[i].az / 2), 1);
-		put(&o, (uint32_t)v[i].el, 1);
+		put(&o, (uint32_t)fmax(v[i].el, 0), 1);
 		put(&o, v[i].el > 15 ? 4 : 3, 2);
 		put(&o, 0, 4);
 	}
