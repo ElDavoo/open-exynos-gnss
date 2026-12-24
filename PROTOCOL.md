@@ -38,7 +38,7 @@ u16 full size (`0x15d0`), u16 0, then a structure whose trailing zeros are not s
 | Offset | Type | Meaning |
 |---|---|---|
 | 0x00 | u8 | satellite, see below |
-| 0x02 | u16 | flags: 0x01 tracked, 0x20 satellite time known, 0x200 carrier locked |
+| 0x02 | u16 | flags: 0x01 tracked, 0x20 satellite time given, 0x08 the time was read from the satellite, 0x200 carrier locked. **Without 0x08 the time is the one of the search list**: right within the data bit of 20 ms, but off by the error of the host's clock |
 | 0x04 | u32 | clock at the time of the measurement, ticks |
 | 0x08 | u32 | bits 0-6: fraction of a tick in 1/128 |
 | 0x10 | s64 | carrier phase |

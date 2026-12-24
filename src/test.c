@@ -48,7 +48,7 @@ static void frames(void)
 static void put(uint8_t *p, uint64_t v, int n) { while (n--) { *p++ = v; v >>= 8; } }
 
 /* the measurement message that the core would send at a place and time */
-static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p, const double *vel, uint64_t clock, double ppm, double noise, int wrong, uint8_t *b)
+static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p, const double *vel, uint64_t clock, double ppm, double noise, int wrong, double assumed, uint8_t *b)
 {
 	int n = 0;
 
@@ -72,6 +72,7 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 		s = time2gpst(t, NULL) - v.delay - (gauss() * noise + (sys == SYS_GLO ? 52 : sys == SYS_CMP ? -12 : 0)) / CLIGHT;
 		if (n == wrong)
 			s += 0.02;
+		s += assumed;
 		s += sys == SYS_GLO ? 10800 - 18 - 4 * 86400 : sys == SYS_CMP ? -14 : 0;
 		s = fmod(s + 7 * 86400, sys == SYS_GLO ? 86400 : 604800);
 		/* the core measures at the edge of a millisecond */
@@ -80,7 +81,7 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 			double back = (s - ms / 1000) * KG_TICK * (1 + ppm * 1e-6), whole = floor(back) + 1, frac = whole - back;
 
 			r[0] = v.num;
-			put(r + 2, 0xad, 2);
+			put(r + 2, assumed ? 0x25 : 0x2d, 2);
 			put(r + 4, clock - (uint64_t)whole, 4);
 			put(r + 8, (uint32_t)(frac * 128), 4);
 		}
@@ -94,10 +95,10 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 	return 16 + 116 * n;
 }
 
-static void session(const char *name, const char *rnx, gtime_t t, double lat, double lon, double alt, double speed, double noise, int wrong, bool hint)
+static void session(const char *name, const char *rnx, gtime_t t, double lat, double lon, double alt, double speed, double noise, int wrong, bool hint, double assumed)
 {
 	static struct kg_engine e, truth;
-	double p[3], v[3], E[9], pos[3] = { lat * D2R, lon * D2R, alt }, ve[3] = { speed, 0, 0 }, err = 0, worst = 0;
+	double p[3], v[3], E[9], pos[3] = { lat * D2R, lon * D2R, alt }, ve[3] = { speed, 0, 0 }, err = 0, worst = 0, early = 0;
 	uint8_t b[0x15d4], list[3200];
 	int first = -1, still = 0;
 
@@ -109,10 +110,10 @@ static void session(const char *name, const char *rnx, gtime_t t, double lat, do
 	matmul("TN", 3, 1, 3, E, ve, v);
 	if (hint)
 		kg_set_position(&e, lat + 4, lon - 5, 0, 800e3);
-	kg_set_time(&e, 1000, timeadd(t, 0.7));          /* the system clock is 0.7 s wrong */
+	kg_set_time(&e, 1000, timeadd(t, assumed ? assumed : 0.7));     /* the system clock is wrong */
 	for (int i = 0; i < 120; i++) {
 		uint64_t clock = 1000 + (uint64_t)(i * KG_TICK * (1 - 0.4e-6));
-		size_t n = measure(&truth, timeadd(t, i), p, v, clock, -0.4, noise, wrong, b), l = kg_list(&e, clock, i, list, sizeof(list));
+		size_t n = measure(&truth, timeadd(t, i), p, v, clock, -0.4, noise, wrong, i < 15 ? assumed : 0, b), l = kg_list(&e, clock, i, list, sizeof(list));
 
 		CHECK(l > 100 && l < 3000, "list of %zu bytes", l);
 		if (kg_engine_epoch(&e, b, n)) {
@@ -124,6 +125,8 @@ static void session(const char *name, const char *rnx, gtime_t t, double lat, do
 			err = hypot(u[0], u[1]);
 			if (first < 0)
 				first = i;
+			if (i < 40)
+				early = fmax(early, err);
 			if (i > 40)
 				worst = fmax(worst, err);
 			still += e.still;
@@ -133,7 +136,8 @@ static void session(const char *name, const char *rnx, gtime_t t, double lat, do
 	}
 	printf("%-28s first position after %d s, worst error after 40 s %.1f m, at the end %.1f m, speed %.2f m/s, clock %.3f ppm, accuracy %.1f m, still %d\n", name, first, worst, err,
 	       hypot(e.fix.ve, e.fix.vn), e.fix.drift * 1e6, e.fix.hacc, still);
-	CHECK(first >= 0 && first < 5, "no quick first position");
+	CHECK(first >= 0 && first < (assumed ? 16 : 5), "no quick first position");
+	CHECK(early < 60, "first positions %.0f m wrong", early);
 	CHECK(worst < 6 + 2 * noise, "position wrong");
 	CHECK(fabs(hypot(e.fix.ve, e.fix.vn) - speed) < 0.5, "speed wrong");
 	CHECK(speed ? still < 5 : still > 80, "standing still not seen correctly");
@@ -150,10 +154,13 @@ int main(int argc, char **argv)
 		return 2;
 	srand(1);
 	frames();
-	session("standing in the open", argv[1], t, 51.4779, -0.0015, 60, 0, 3, -1, false);
-	session("weak signals", argv[1], t, -33.8568, 151.2153, 30, 0, 10, -1, false);
-	session("driving at 90 km/h", argv[1], t, 40.6892, -74.0445, 20, 25, 3, -1, true);
-	session("one satellite 20 ms wrong", argv[1], t, 0.001, 0.001, 0, 0, 3, 3, true);
+	session("standing in the open", argv[1], t, 51.4779, -0.0015, 60, 0, 3, -1, false, 0);
+	session("weak signals", argv[1], t, -33.8568, 151.2153, 30, 0, 10, -1, false, 0);
+	session("driving at 90 km/h", argv[1], t, 40.6892, -74.0445, 20, 25, 3, -1, true, 0);
+	session("one satellite 20 ms wrong", argv[1], t, 0.001, 0.001, 0, 0, 3, 3, true, 0);
+	/* until a satellite is read, the core repeats the time of the host */
+	session("clock of the host 160 ms off", argv[1], t, 41.9, 12.5, 50, 0, 3, -1, true, 0.16);
+	session("clock of the host 1.3 s off", argv[1], t, 35.7, 139.7, 50, 0, 3, -1, true, -1.3);
 	{                                       /* garbage must not crash the engine */
 		static struct kg_engine e;
 		uint8_t b[2300];

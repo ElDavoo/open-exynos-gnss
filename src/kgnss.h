@@ -46,7 +46,7 @@ bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t);      /* is there a us
 /* ---- position (engine.c) ---- */
 struct kg_meas {
 	int num, sat;
-	uint16_t flags;
+	uint16_t flags;                 /* 0x01 tracked, 0x20 with time, 0x08 read from the satellite and not only assumed */
 	double ttx, trx;                /* satellite time as sent; receiver time relative to the epoch; s */
 	double freq, cn0;               /* Doppler including the clock error, Hz; dB-Hz */
 	double cycles;                  /* carrier wavelengths to add for precise changes */
@@ -73,6 +73,7 @@ struct kg_engine {
 	int nmeas;
 	uint64_t clock;                 /* of the epoch, ticks */
 	bool run;                       /* the filter runs */
+	bool verified;                  /* a satellite has confirmed the time */
 	double x[KG_NX], P[KG_NX][KG_NX];
 	uint64_t t0;                    /* the clock and the GPS time that the clock error counts from */
 	gtime_t g0;

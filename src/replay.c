@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Runs a recording of the core's traffic through the engine. usage: replay CAPTURE [LAT LON ALT] [-T 'Y M D H M S'] [-o orbits.rnx] [-v] [-d] */
+/* Runs a recording of the core's traffic through the engine. usage: replay CAPTURE [LAT LON ALT] [-T 'Y M D H M S'] [-z TIMEZONE] [-o orbits.rnx] [-v] [-d] */
 #include "session.h"
 #include <math.h>
 #include <stdio.h>
@@ -16,7 +16,7 @@ int main(int argc, char **argv)
 	static double dist[100000], up[100000];
 	double ref[3], rpos[3], E[9], first = -1, t0 = -1;
 	bool have = argc > 4 && argv[2][0] != '-', verbose = false, detail = false;
-	const char *rnx = NULL;
+	const char *rnx = NULL, *zone = NULL;
 	uint8_t h[16], buf[65536];
 	gtime_t start = epoch2time((double[]){ 2026, 12, 24, 17, 5, 0 });
 	static double pull[100000];
@@ -27,6 +27,8 @@ int main(int argc, char **argv)
 	for (int i = 2; i < argc; i++) {
 		verbose |= !strcmp(argv[i], "-v");
 		detail |= !strcmp(argv[i], "-d");
+		if (!strcmp(argv[i], "-z") && i + 1 < argc)
+			zone = argv[i + 1];
 		if (!strcmp(argv[i], "-T") && i + 1 < argc)
 			str2time(argv[i + 1], 0, 40, &start);
 		if (!strcmp(argv[i], "-o") && i + 1 < argc)
@@ -38,6 +40,7 @@ int main(int argc, char **argv)
 		xyz2enu(rpos, E);
 	}
 	kg_engine_init(&e);
+	kg_hint_zone(&e, zone);
 	if (rnx)                                /* public orbits instead of those in the recording */
 		printf("%d orbits from the file; ", kg_orbits_load(&e.nav, rnx, start));
 	while (fread(h, 1, 16, f) == 16) {

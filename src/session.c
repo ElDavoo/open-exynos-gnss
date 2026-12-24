@@ -84,7 +84,7 @@ bool kg_session_start(struct kg_session *s)
 	struct load l = { s->fwlen, 0, (uintptr_t)s->fw };
 	uint32_t id = 0;
 
-	s->ready = s->rough = false;
+	s->ready = s->rough = s->again = false;
 	s->ps.len = s->ps.done = 0;
 	s->seq = 0;
 	s->sent = s->corrected = 0;
@@ -207,9 +207,9 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 			rough_time(s);
 		kg_engine_epoch(&s->eng, m->data, m->len);
 		if (ran && !s->eng.run) {
+			/* the core has taken over our wrong time and marks it as confirmed: only a restart cleans that */
 			say(s, "the position does not fit any more, starting again");
-			s->rough = false;
-			rough_time(s);
+			s->again = true;
 		}
 		if (s->epoch)
 			s->epoch(s->arg, s);
@@ -254,6 +254,8 @@ bool kg_session_step(struct kg_session *s, int timeout_ms, int wake)
 		}
 	}
 	t = kg_boottime();
+	if (s->again)
+		return false;
 	if (t - s->heard > (s->ready ? 10 : 3)) {
 		say(s, "the core is silent");
 		return false;

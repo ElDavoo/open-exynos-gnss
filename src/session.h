@@ -8,7 +8,7 @@ struct kg_session {
 	struct kg_engine eng;
 	struct kg_parser ps;
 	int fd;
-	bool ready, rough;              /* the core works; the time from the system is set */
+	bool ready, rough, again;       /* the core works; the time from the system is set; it has to be started again */
 	uint8_t seq;
 	uint8_t *fw;
 	size_t fwlen;

@@ -122,6 +122,9 @@ static int observations(struct kg_engine *e, gtime_t t, obsd_t *obs, struct kg_m
 		o->D[0] = m->freq - (sys == SYS_CMP ? KG_IF * (1 - freq / FREQL1) : sys == SYS_GLO ? 5.9 : 0);
 		o->P[0] = CLIGHT * (timediff(t, sent(m->num, m->ttx, t)) + m->trx * (1 + o->D[0] / freq));
 		o->SNR[0] = m->cn0;
+		for (int k = 0; e->run && k < KG_SLOTS; k++)
+			if (e->slot[k].sat == m->sat)
+				o->P[0] += CLIGHT * 1e-3 * e->slot[k].shift;
 		if (o->P[0] < 1e6 || o->P[0] > 1e8)     /* the clock is not that wrong */
 			if (e->run)
 				continue;
@@ -146,6 +149,19 @@ static double echo(double cn0, double el, int sys)
 #define BDS_BIAS -12.0
 #define BIAS_SIGMA 15.0
 
+/* range rate that is left if the receiver stands still; the clock error is still in it */
+static double range_rate(const obsd_t *o, const double *rs, const double *dts, const double *los, const double *x, const nav_t *nav)
+{
+	return -o->D[0] * CLIGHT / sat2freq(o->sat, o->code[0], nav) - dot3(rs + 3, los) - OMGE / CLIGHT * (rs[4] * x[0] - rs[3] * x[1]) + CLIGHT * dts[1];
+}
+/* The core sometimes locks on a BeiDou signal one step of the data rate (50 Hz) beside it. Then the range is wrong too */
+static bool beside(double d)
+{
+	double w = 50 * CLIGHT / FREQ1_CMP, k = floor(d / w + 0.5);
+
+	return k != 0 && fabs(d - k * w) < 3;
+}
+
 /*
  * The first position: least squares from the middle of the Earth. RTKLIB's solution needs a satellite more for each system; here
  * the offsets between the systems are roughly known, and so may be the position.
@@ -156,17 +172,17 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 	int svh[KG_MAXMEAS];
 
 	satposs(obs[0].time, obs, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
-	memset(x, 0, 6 * sizeof(*x));
+	memset(x, 0, 7 * sizeof(*x));
 	if (e->hinted)
 		memcpy(x, e->hint, 3 * sizeof(*x));
 	x[4] = GLO_BIAS;
 	x[5] = BDS_BIAS;
 	for (int it = 0; it < 15; it++) {
-		double N[36] = { 0 }, y[6] = { 0 }, dx[6], pos[3], h[6];
+		double N[49] = { 0 }, y[7] = { 0 }, dx[7], pos[3], h[7];
 		bool near = norm(x, 3) > 6.3e6 && norm(x, 3) < 6.4e6;
 		int used = 0;
 
-#define ADD(v, sg) do { for (int a_ = 0; a_ < 6; a_++) { for (int b_ = 0; b_ < 6; b_++) N[a_ + 6 * b_] += h[a_] * h[b_] / SQ(sg); y[a_] += h[a_] * (v) / SQ(sg); } } while (0)
+#define ADD(v, sg) do { for (int a_ = 0; a_ < 7; a_++) { for (int b_ = 0; b_ < 7; b_++) N[a_ + 7 * b_] += h[a_] * h[b_] / SQ(sg); y[a_] += h[a_] * (v) / SQ(sg); } } while (0)
 		ecef2pos(x, pos);
 		for (int i = 0; i < n; i++) {
 			int sys = satsys(obs[i].sat, NULL);
@@ -189,6 +205,8 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 			for (int k = 0; k < 3; k++)
 				h[k] = -los[k];
 			h[3] = 1; h[4] = sys == SYS_GLO; h[5] = sys == SYS_CMP;
+			h[6] = dot3(rs + 6 * i + 3, los) + OMGE / CLIGHT * (rs[4 + 6 * i] * x[0] - rs[3 + 6 * i] * x[1]);
+			v -= h[6] * x[6];
 			ADD(v, sg);
 			res[i] = v / sg;
 			used++;
@@ -197,6 +215,7 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 			return false;
 		memset(h, 0, sizeof(h)); h[4] = 1; ADD(GLO_BIAS - x[4], BIAS_SIGMA);
 		memset(h, 0, sizeof(h)); h[5] = 1; ADD(BDS_BIAS - x[5], BIAS_SIGMA);
+		memset(h, 0, sizeof(h)); h[6] = 1; ADD(-x[6], e->verified ? 1e-5 : 1.0);
 		if (near) {                     /* nobody is far below the sea or above the mountains */
 			memset(h, 0, sizeof(h));
 			for (int k = 0; k < 3; k++)
@@ -206,10 +225,10 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 		for (int k = 0; e->hinted && k < 3; k++) {
 			memset(h, 0, sizeof(h)); h[k] = 1; ADD(e->hint[k] - x[k], fmax(e->hint_unc, 100));
 		}
-		if (matinv(N, 6))
+		if (matinv(N, 7))
 			return false;
-		matmul("NN", 6, 1, 6, N, y, dx);
-		for (int k = 0; k < 6; k++)
+		matmul("NN", 7, 1, 7, N, y, dx);
+		for (int k = 0; k < 7; k++)
 			x[k] += dx[k];
 		if (norm(dx, 3) < 0.1 && near) {
 			memcpy(cov, N, sizeof(N));
@@ -227,13 +246,15 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 
 static bool start(struct kg_engine *e, const obsd_t *obs, int n, gtime_t t)
 {
-	double x[6], P[36], worst, w2, x2[6], P2[36];
+	double x[7], P[49], worst, w2, x2[7], P2[49];
 	unsigned skip = 0;
 	int who, w;
+	bool again = false;
 
 	if (n > 31)
 		return false;
-	if (!first_solution(e, obs, n, 0, x, P, &worst, &who))
+solve_again:
+	if (!first_solution(e, obs, n, skip, x, P, &worst, &who))
 		worst = 1e9;
 	while (worst > 3) {                     /* leave out the one without which the others agree best */
 		double best = worst;
@@ -250,10 +271,49 @@ static bool start(struct kg_engine *e, const obsd_t *obs, int n, gtime_t t)
 		if (!first_solution(e, obs, n, skip, x, P, &worst, &who))
 			return false;
 	}
-	e->guess_unc = 2 * sqrt(P[0] + P[7] + P[14]) + 500;
+	e->guess_unc = 2 * sqrt(P[0] + P[8] + P[16]) + 500;
 	memcpy(e->guess, x, sizeof(e->guess));
-	if (P[0] + P[7] + P[14] > SQ(200))
+	if (P[0] + P[8] + P[16] > SQ(200))
 		return false;
+	/* BeiDou satellites beside their signal: compare with the others, if those agree */
+	if (!again) {
+		double rs[6 * KG_MAXMEAS], dts[2 * KG_MAXMEAS], var[KG_MAXMEAS], d[KG_MAXMEAS], los[3], sum = 0, lo = 1e9, hi = -1e9;
+		int svh[KG_MAXMEAS], m = 0;
+		unsigned out = 0;
+
+		satposs(obs[0].time, obs, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
+		for (int i = 0; i < n; i++) {
+			d[i] = 1e9;
+			if (geodist(rs + 6 * i, x, los) <= 0)
+				continue;
+			d[i] = range_rate(&obs[i], rs + 6 * i, dts + 2 * i, los, x, &e->nav.nav);
+			if (satsys(obs[i].sat, NULL) != SYS_CMP) {
+				sum += d[i];
+				lo = fmin(lo, d[i]);
+				hi = fmax(hi, d[i]);
+				m++;
+			}
+		}
+		for (int i = 0; m && hi - lo < 6 && i < n; i++)
+			if (satsys(obs[i].sat, NULL) == SYS_CMP && d[i] < 1e8 && beside(d[i] - sum / m))
+				out |= 1u << i;
+		if (out & ~skip) {
+			skip |= out;
+			again = true;
+			worst = 1e9;
+			if (n - __builtin_popcount(skip) < 3)
+				return false;
+			goto solve_again;
+		}
+	}
+	/* without confirmation the time may be wrong by whole data bits. Enough satellites show by how many */
+	if (!e->verified) {
+		double step = 0.02 * floor(x[6] / 0.02 + 0.5);
+
+		if (n - __builtin_popcount(skip) < 6 || sqrt(P[48]) > 0.003 || fabs(x[6] - step) > 0.008)
+			return false;
+		t = timeadd(t, step);
+	}
 	memset(e->x, 0, sizeof(e->x));
 	memset(e->P, 0, sizeof(e->P));
 	memset(e->slot, 0, sizeof(e->slot));
@@ -265,7 +325,7 @@ static bool start(struct kg_engine *e, const obsd_t *obs, int n, gtime_t t)
 		for (int i = 0; i < 6; i++) {
 			e->x[to[i]] = x[i];
 			for (int j = 0; j < 6; j++)
-				e->P[to[i]][to[j]] = 4 * P[i + 6 * j];
+				e->P[to[i]][to[j]] = 4 * P[i + 7 * j];
 		}
 	}
 	e->P[X_G][X_G] += 1; e->P[X_C][X_C] += 1;
@@ -399,7 +459,7 @@ static void standing(struct kg_engine *e, double dt)
 static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas **who, int n)
 {
 	double rs[6 * KG_MAXMEAS], dts[2 * KG_MAXMEAS], var[KG_MAXMEAS];
-	int svh[KG_MAXMEAS], used = 0, seen = 0;
+	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0;
 
 	satposs(obs[0].time, obs, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
 	for (int i = 0; i < n; i++) {
@@ -416,6 +476,9 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 		who[i]->el = azel[1] * R2D;
 		if (azel[1] < 3 * D2R)
 			continue;
+		if (sys == SYS_CMP && e->epochs - e->since > 5 &&
+		    beside(range_rate(&obs[i], rs + 6 * i, dts + 2 * i, los, e->x, &e->nav.nav) + dot3(e->x + X_V, los) - e->x[X_D]))
+			continue;
 		seen++;
 		freq = sat2freq(obs[i].sat, obs[i].code[0], &e->nav.nav);
 		ionocorr(obs[i].time, &e->nav.nav, obs[i].sat, pos, azel, IONOOPT_BRDC, &ion, &vi);
@@ -426,7 +489,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 			int sl = find_slot(e, obs[i].sat, dt, SQ(ec)), st = X_M + sl;
 			struct kg_slot *s = &e->slot[sl];
 			double tgd = sys == SYS_GLO ? 0 : e->nav.nav.eph[obs[i].sat - 1].tgd[0];
-			double v = obs[i].P[0] + CLIGHT * 1e-3 * s->shift - CLIGHT * tgd - (r + e->x[X_B] - CLIGHT * dts[2 * i] + ion + tro) -
+			double v = obs[i].P[0] - CLIGHT * tgd - (r + e->x[X_B] - CLIGHT * dts[2 * i] + ion + tro) -
 				   (sys == SYS_GLO ? e->x[X_G] : sys == SYS_CMP ? e->x[X_C] : 0) - e->x[st], range;
 
 			e->P[st][st] += SQ(ec) * (1 - f * f);
@@ -438,18 +501,24 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 				h[X_G] = 1;
 			if (sys == SYS_CMP)
 				h[X_C] = 1;
-			/* wrong by whole milliseconds: the core has guessed the edge of a bit wrongly */
-			if (fabs(v) > 2e5 && fabs(v) < 2e7) {
-				double ms = v / (CLIGHT * 1e-3);
+			/*
+			 * Off by whole milliseconds: the time was only assumed, or the core has guessed the edge of a bit wrongly.
+			 * If the satellite itself has told the time, it may also be the filter that is wrong.
+			 */
+			if (fabs(v) > 2e5 && fabs(v) < 3e8) {
+				double ms = v / (CLIGHT * 1e-3), whole = floor(ms + 0.5);
 
-				if (fabs(ms - floor(ms + 0.5)) < 1e-3) {
-					s->shift -= (int)floor(ms + 0.5);
-					v -= CLIGHT * 1e-3 * floor(ms + 0.5);
+				if (fabs(ms - whole) < 2e-3) {
+					wrong += (who[i]->flags & 8) && fabs(fmod(whole, 20)) < 0.5 && !s->shift;
+					s->shift -= (int)whole;
+					s->range = 0;
+					seen--;
+					continue;               /* right from the next epoch on */
 				}
 			}
 			who[i]->res = v;
 			who[i]->sg = sqrt(SQ(sg) + SQ(ec));
-			range = obs[i].P[0] + CLIGHT * 1e-3 * s->shift + who[i]->cycles * CLIGHT / freq;
+			range = obs[i].P[0] + who[i]->cycles * CLIGHT / freq;
 			ok = update(e, h, v, SQ(sg), 4);
 
 			memset(h, 0, sizeof(h));
@@ -463,12 +532,6 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 			} else {
 				rate = -obs[i].D[0] * CLIGHT / freq - rate;
 				sg = 0.4 + 1.4 * pow(10, (18 - obs[i].SNR[0]) / 10);
-			}
-			if (sys == SYS_CMP) {           /* the core often locks one step of the data rate beside the signal */
-				double w = 50 * CLIGHT / freq, d = rate + dot3(e->x + X_V, los) - e->x[X_D], k = floor(d / w + 0.5);
-
-				if (fabs(d - k * w) < 3 && e->epochs - e->since > 5)
-					rate -= k * w;
 			}
 			who[i]->rr = rate;
 			who[i]->rs = sg;
@@ -488,11 +551,12 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 		if (!ok)
 			continue;
 		used++;
+		sure += !!(who[i]->flags & 8) && !e->slot[find_slot(e, obs[i].sat, e->prev, 0)].shift;
 		who[i]->used = true;
 	}
 	standing(e, e->prev - e->last);
 	/* most satellites disagree with the filter: it is wrong, not they */
-	e->bad = seen >= 4 && used * 2 < seen ? e->bad + 1 : 0;
+	e->bad = wrong > sure ? 5 : seen >= 4 && used * 2 < seen ? e->bad + 1 : 0;
 	return used;
 }
 
@@ -533,22 +597,52 @@ static void first_satellite(struct kg_engine *e, gtime_t t)
 	double delay = 0.077;
 
 	for (int i = 0; i < e->nmeas; i++)
-		if ((e->meas[i].flags & 0x21) == 0x21 && e->meas[i].ttx > 1 && (!m || e->meas[i].cn0 > m->cn0))
+		if ((e->meas[i].flags & 0x21) == 0x21 && e->meas[i].ttx > 1 && (!m || e->meas[i].cn0 + 50 * !!(e->meas[i].flags & 8) > m->cn0 + 50 * !!(m->flags & 8)))
 			m = &e->meas[i];
 	if (!m || m->cn0 < 15)
 		return;
-	e->tunc = 0.01;
+	e->tunc = m->flags & 8 ? 0.01 : fmax(e->tunc, 0.01);
 	if (p && m->sat && kg_look(e, m->sat, t, p, &v)) {
 		delay = v.delay;
-		e->tunc = fmin(unc / CLIGHT + 1e-5, 0.01);
+		if (m->flags & 8)
+			e->tunc = fmin(unc / CLIGHT + 1e-5, 0.01);
 		if (30 + unc * 1e-3 < e->cunc) {
 			e->coff = -(m->freq - v.freq) / FREQL1;
 			e->cunc = 30 + unc * 1e-3;
 		}
 	}
+	if (!(m->flags & 8))                    /* its time was ours */
+		return;
 	/* arrival at the clock e->clock + trx */
 	e->t0 = e->clock;
 	e->g0 = timeadd(sent(m->num, m->ttx, t), delay - m->trx);
+}
+
+/* One satellite has told the time: correct the assumed times of the others by whole data bits */
+static void same_bits(struct kg_engine *e, gtime_t t)
+{
+	double unc, ref = 1e9;
+	const double *p = kg_where(e, &unc);
+	struct kg_view v;
+
+	if (!e->verified || !p || unc > 1.5e6)
+		return;
+	for (int pass = 0; pass < 2; pass++)
+		for (int i = 0; i < e->nmeas; i++) {
+			struct kg_meas *m = &e->meas[i];
+			double d;
+
+			if ((m->flags & 0x21) != 0x21 || !m->sat || (m->flags & 8 ? 0 : 1) != pass || !kg_look(e, m->sat, t, p, &v))
+				continue;
+			/* arrival minus what is expected from here; the same for all, apart from bits */
+			d = timediff(sent(m->num, m->ttx, t), t) + v.delay - m->trx;
+			if (!pass) {
+				if (ref > 1e8)
+					ref = d;
+			} else if (ref < 1e8) {
+				m->ttx -= 0.02 * floor((d - ref) / 0.02 + 0.5);
+			}
+		}
 }
 
 bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
@@ -579,11 +673,15 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 	if (!e->run) {
 		/* the system clock may be seconds off, the satellites are not */
 		t = kg_time(e, e->clock);
-		for (int i = 0; i < e->nmeas; i++)
-			if ((e->meas[i].flags & 0x21) == 0x21 && e->meas[i].ttx > 1) {
-				t = timeadd(sent(e->meas[i].num, e->meas[i].ttx, t), 0.075);
-				break;
-			}
+		e->verified = false;
+		for (int pass = 0; pass < 2 && !e->verified; pass++)
+			for (int i = 0; i < e->nmeas; i++)
+				if ((e->meas[i].flags & 0x21) == 0x21 && e->meas[i].ttx > 1 && (pass || e->meas[i].flags & 8)) {
+					t = timeadd(sent(e->meas[i].num, e->meas[i].ttx, t), 0.075);
+					e->verified = !pass;
+					break;
+				}
+		same_bits(e, t);
 		n = observations(e, t, obs, who);
 		if (n < 2 || !start(e, obs, n, t)) {
 			first_satellite(e, t);

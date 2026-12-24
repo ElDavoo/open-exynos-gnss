@@ -24,12 +24,29 @@ static void entry(struct out *o, uint64_t clock, int num, int state, int type)
 bool kg_look(const struct kg_engine *e, int sat, gtime_t t, const double *p, struct kg_view *v)
 {
 	double rs[6], dts[2], var, los[3], azel[2], pos[3], r, rate, freq;
-	double unc;
-	int svh, sys = satsys(sat, NULL);
+	double unc, later[3];
+	int prn, sys = satsys(sat, &prn);
 
 	kg_where(e, &unc);
-	if (!kg_orbit(&e->nav, sat, t) || !satpos(timeadd(t, -0.075), t, sat, EPHOPT_BRDC, &e->nav.nav, rs, dts, &var, &svh))
-		return false;
+	/* for a search, old orbits do: a few km after some hours */
+	if (sys == SYS_GLO) {
+		const geph_t *g = &e->nav.nav.geph[prn - 1];
+
+		if (!g->sat || fabs(timediff(g->toe, t)) > 3 * 3600)
+			return false;
+		geph2pos(timeadd(t, -0.075), g, rs, dts, &var);
+		geph2pos(timeadd(t, -0.074), g, later, dts + 1, &var);
+	} else {
+		const eph_t *g = &e->nav.nav.eph[sat - 1];
+
+		if (!sys || !g->sat || g->svh || fabs(timediff(g->toe, t)) > 24 * 3600)
+			return false;
+		eph2pos(timeadd(t, -0.075), g, rs, dts, &var);
+		eph2pos(timeadd(t, -0.074), g, later, dts + 1, &var);
+	}
+	for (int i = 0; i < 3; i++)
+		rs[3 + i] = (later[i] - rs[i]) / 0.001;
+	dts[1] = (dts[1] - dts[0]) / 0.001;
 	r = geodist(rs, p, los);
 	ecef2pos(p, pos);
 	satazel(pos, los, azel);
