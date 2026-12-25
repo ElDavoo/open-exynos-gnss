@@ -44,6 +44,8 @@ Usual SUPL clients send the mobile phone cell and the number of the SIM card (IM
 
 It asks only while an app uses GPS, only if "assisted GPS" is on (`settings get global assisted_gps_enabled`), and at most every two hours. Android tells this to the library only if the GPS service declares the capability `MSB`, and the service needs the group `inet` and network rights in SELinux, see `android/sepolicy.rule` and `android/lineageos-gnss-service.patch` (for the service of the LineageOS port).
 
+**In a ROM build** a GNSS HAL may not use the network at all (`hal_neverallows.te` of Android's sepolicy), so there the library works without this and the first position takes longer, until somebody writes a small service of its own for it. A Magisk module can allow it, see `android/sepolicy.rule`. The rest of what a ROM needs is in [this pull request](https://github.com/alessandro-fontana/android_device_samsung_gtaxlwifi/pull/1).
+
 ## Parts
 
 - [`PROTOCOL.md`](PROTOCOL.md): how to talk to the core: start, frames ("BETP"), search list, measurements, navigation data
