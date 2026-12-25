@@ -33,6 +33,10 @@ Not tested or missing:
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
 - Galileo, QZSS and SBAS; raw measurements for apps (`GnssMeasurement`); SUPL/A-GNSS
 
+## Devices with this chip
+
+The Exynos 7870 (`universal7870`) is in the Samsung Galaxy Tab A 10.1 2016 (SM-T580, **SM-T585**), J7 2016 (SM-J710), J7 Prime (SM-G610), A3 2017 (SM-A320), J5 2017 (SM-J530), J7 2017 / J7 Pro (SM-J730), J7 Nxt / Core (SM-J701), J6 (SM-J600), A6 2018 (SM-A600) and M10 (SM-M105). **Only the SM-T585 was tested.** The others should have the same GNSS core, if they do not use a separate GPS chip (as the SM-T580 does, from Broadcom). Reports are welcome.
+
 ## Parts
 
 - [`PROTOCOL.md`](PROTOCOL.md): how to talk to the core: start, frames ("BETP"), search list, measurements, navigation data
@@ -59,6 +63,8 @@ On the device: `gps.default.so` goes to `/vendor/lib64/hw/`, the firmware to `/v
 
 ## Related projects
 
+- [open-exynos-gnss-firmware](https://github.com/ElDavoo/open-exynos-gnss-firmware): open firmware for the core itself
+- [open-exynos-mfc](https://github.com/ElDavoo/open-exynos-mfc): open firmware for the video codec of the same chip
 - [exynos-modem](https://github.com/Trijal08/exynos-modem) has an open service for the newer KEPLER core in the Pixel 9, which calculates the position by itself
 - [shannond](https://github.com/a3y17lte-mainline/hardware_samsung_shannond): open radio service for the modem of the same chip
 
