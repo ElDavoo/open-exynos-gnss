@@ -18,7 +18,7 @@ struct kg_session {
 	size_t fwlen;
 	uint64_t clock;                 /* the core's clock ... */
 	double at;                      /* ... at this time of CLOCK_BOOTTIME */
-	double started, sent, heard, corrected;
+	double started, sent, heard, corrected, predicted;
 	int fails;
 	gtime_t (*now)(void *);         /* GPS time of the system, .time = 0: unknown */
 	void (*log)(void *, const char *);

@@ -4,7 +4,7 @@ RTK = rtkcmn ephemeris pntpos rcvraw preceph sbas ionex rinex
 CFLAGS ?= -O2 -g
 DEF = -std=gnu11 -DENAGLO -DENACMP -I$(R) -Ithird_party/android/include -fvisibility=hidden -ffunction-sections -fdata-sections
 OUT ?= out/pc
-KG = betp nav engine list session
+KG = betp nav predict engine list session
 all: $(OUT)/replay $(OUT)/kgnss
 $(OUT)/rtk_%.o: $(R)/%.c ; @mkdir -p $(OUT); $(CC) $(CFLAGS) $(DEF) -w -c $< -o $@
 $(OUT)/%.o: src/%.c src/kgnss.h src/session.h ; @mkdir -p $(OUT); $(CC) $(CFLAGS) $(DEF) -Wall -Wextra -c $< -o $@

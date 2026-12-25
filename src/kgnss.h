@@ -30,12 +30,25 @@ struct kg_nav {
 	struct kg_words gps[NSATGPS][5], bds[MAXPRNCMP][3];
 	uint32_t glo[14][4][4];
 	double glo_t[14][4];
+	eph_t *base;                    /* what the satellites have sent; nav may hold orbits calculated from that */
+	geph_t *gbase;
+	float sigma[MAXSAT];            /* 0: sent by the satellite; else: calculated, with this error in m */
+	double tried[MAXSAT];
+	bool pole;                      /* kg_pole is known */
 	int glo_slot[14];               /* satellite of a frequency channel, 0 = unknown */
 	unsigned good, bad;
 };
 void kg_nav_init(struct kg_nav *n);
 void kg_nav_free(struct kg_nav *n);
 /* one 0x51 message; now: about the current time. Returns the satellite (RTKLIB number) with a new orbit, or 0 */
+void kg_propagate(gtime_t t, double *rs, double dt, double srp);     /* predict.c */
+extern double kg_pole[2];
+bool kg_find_pole(const eph_t *const *e, int n);
+bool kg_state(const void *orbit, bool glo, gtime_t t0, double srp, double *rs);
+/* a new orbit for nav.eph or nav.geph has come */
+void kg_orbit_new(struct kg_nav *n, int sat);
+/* calculates one orbit for now if there is one that has become too old: call it now and then. pos: only visible satellites. Returns the satellite or 0 */
+int kg_predict_step(struct kg_nav *n, gtime_t t, const double *pos);
 int kg_week(const uint8_t *d, size_t len, int after);
 int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now);
 int kg_sat(const struct kg_nav *n, int num);            /* number of the core -> RTKLIB, 0 = unknown */

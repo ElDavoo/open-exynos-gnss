@@ -202,7 +202,7 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 			}
 			v = obs[i].P[0] - (sys == SYS_GLO ? 0 : CLIGHT * e->nav.nav.eph[obs[i].sat - 1].tgd[0]) -
 			    (r + x[3] - CLIGHT * dts[2 * i] + ion * SQ(FREQL1 / freq) + tro) - (sys == SYS_GLO ? x[4] : sys == SYS_CMP ? x[5] : 0);
-			sg = sqrt(SQ(noise(obs[i].SNR[0])) + SQ(echo(obs[i].SNR[0], azel[1], sys)));
+			sg = sqrt(SQ(noise(obs[i].SNR[0])) + SQ(echo(obs[i].SNR[0], azel[1], sys)) + SQ(e->nav.sigma[obs[i].sat - 1]));
 			for (int k = 0; k < 3; k++)
 				h[k] = -los[k];
 			h[3] = 1; h[4] = sys == SYS_GLO; h[5] = sys == SYS_CMP;
@@ -486,7 +486,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 		tropcorr(obs[i].time, &e->nav.nav, pos, azel, TROPOPT_SAAS, &tro, &vt);
 		ion *= SQ(FREQL1 / freq);
 		{
-			double ec = echo(obs[i].SNR[0], azel[1], sys), dt = e->prev, f = exp(-(dt - e->last) / ECHO_TIME);
+			double ec = hypot(echo(obs[i].SNR[0], azel[1], sys), e->nav.sigma[obs[i].sat - 1]), dt = e->prev, f = exp(-(dt - e->last) / ECHO_TIME);
 			int sl = find_slot(e, obs[i].sat, dt, SQ(ec)), st = X_M + sl;
 			struct kg_slot *s = &e->slot[sl];
 			double tgd = sys == SYS_GLO ? 0 : e->nav.nav.eph[obs[i].sat - 1].tgd[0];

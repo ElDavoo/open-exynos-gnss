@@ -217,6 +217,8 @@ static void take_changes(void)
 		if (g.forget & GPS_DELETE_EPHEMERIS) {
 			memset(s.eng.nav.nav.eph, 0, MAXSAT * sizeof(eph_t));
 			memset(s.eng.nav.nav.geph, 0, NSATGLO * sizeof(geph_t));
+			memset(s.eng.nav.base, 0, MAXSAT * sizeof(eph_t));
+			memset(s.eng.nav.gbase, 0, NSATGLO * sizeof(geph_t));
 			memset(s.eng.nav.gps, 0, sizeof(s.eng.nav.gps));
 			memset(s.eng.nav.bds, 0, sizeof(s.eng.nav.bds));
 			memset(s.eng.nav.glo_t, 0, sizeof(s.eng.nav.glo_t));

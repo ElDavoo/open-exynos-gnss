@@ -317,6 +317,13 @@ bool kg_session_step(struct kg_session *s, int timeout_ms, int wake)
 		}
 	}
 	t = kg_boottime();
+	if (t - s->predicted > 0.25) {          /* old orbits, one after the other: some 0.1 s each */
+		double unc;
+		const double *pos = kg_where(&s->eng, &unc);
+		int sat = kg_predict_step(&s->eng.nav, s->clock ? kg_time(&s->eng, clock_now(s)) : (gtime_t){ 0 }, pos);
+
+		s->predicted = kg_boottime() + (sat ? 0 : 10);
+	}
 	if (s->again)
 		return false;
 	if (t - s->heard > (s->ready ? 10 : 3)) {
@@ -342,11 +349,11 @@ bool kg_orbits_save(const struct kg_nav *n, const char *path)
 	strcpy(o.prog, "kgnss");
 	outrnxnavh(f, &o, &n->nav);
 	for (int i = 0; i < n->nav.n; i++)
-		if (n->nav.eph[i].sat)
-			outrnxnavb(f, &o, &n->nav.eph[i]);
+		if (n->base[i].sat)             /* not the calculated ones: errors would add up */
+			outrnxnavb(f, &o, &n->base[i]);
 	for (int i = 0; i < n->nav.ng; i++)
-		if (n->nav.geph[i].sat)
-			outrnxgnavb(f, &o, &n->nav.geph[i]);
+		if (n->gbase[i].sat)
+			outrnxgnavb(f, &o, &n->gbase[i]);
 	if (fclose(f))
 		return false;
 	return !rename(tmp, path);
@@ -364,10 +371,11 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 		int sys = satsys(all->eph[i].sat, NULL);
 		eph_t *o = &n->nav.eph[all->eph[i].sat - 1];
 
-		if ((sys == SYS_GPS || sys == SYS_CMP) && fabs(timediff(all->eph[i].toe, now)) < 24 * 3600 &&      /* old ones are good for the search; kg_orbit() decides about positions */
+		if ((sys == SYS_GPS || sys == SYS_CMP) && fabs(timediff(all->eph[i].toe, now)) < 14 * 86400 && /* old ones are the start for predict.c */
 		    (!o->sat || fabs(timediff(all->eph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
 			used += !o->sat;
 			*o = all->eph[i];
+			kg_orbit_new(n, o->sat);
 		}
 	}
 	for (int i = 0; i < all->ng; i++) {
@@ -376,10 +384,11 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 
 		satsys(all->geph[i].sat, &prn);
 		o = &n->nav.geph[prn - 1];
-		if (fabs(timediff(all->geph[i].toe, now)) < 3 * 3600 &&   /* good enough to search; positions need newer ones */
+		if (fabs(timediff(all->geph[i].toe, now)) < 4 * 86400 &&
 		    (!o->sat || fabs(timediff(all->geph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
 			used += !o->sat;
 			*o = all->geph[i];
+			kg_orbit_new(n, o->sat);
 		}
 	}
 	if (norm(all->ion_gps, 8) > 0)

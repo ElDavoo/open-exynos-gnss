@@ -17,6 +17,8 @@ void kg_nav_init(struct kg_nav *n)
 	memset(n, 0, sizeof(*n));
 	n->nav.eph = calloc(MAXSAT, sizeof(eph_t));
 	n->nav.geph = calloc(NSATGLO, sizeof(geph_t));
+	n->base = calloc(MAXSAT, sizeof(eph_t));
+	n->gbase = calloc(NSATGLO, sizeof(geph_t));
 	n->nav.n = n->nav.nmax = MAXSAT;
 	n->nav.ng = n->nav.ngmax = NSATGLO;
 }
@@ -24,6 +26,8 @@ void kg_nav_free(struct kg_nav *n)
 {
 	free(n->nav.eph);
 	free(n->nav.geph);
+	free(n->base);
+	free(n->gbase);
 	memset(n, 0, sizeof(*n));
 }
 
@@ -166,6 +170,7 @@ static int gps_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, un
 		return 0;
 	eph.sat = sat;
 	n->nav.eph[sat - 1] = eph;
+	kg_orbit_new(n, sat);
 	return sat;
 }
 
@@ -233,6 +238,7 @@ static int bds_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, un
 		return 0;
 	eph.sat = sat;
 	n->nav.eph[sat - 1] = eph;
+	kg_orbit_new(n, sat);
 	return sat;
 }
 
@@ -273,6 +279,7 @@ static int glo_message(struct kg_nav *n, int num, int str, const uint32_t *w, un
 	if (n->nav.geph[prn - 1].sat && timediff(n->nav.geph[prn - 1].toe, g.toe) == 0)
 		return 0;
 	n->nav.geph[prn - 1] = g;
+	kg_orbit_new(n, g.sat);
 	return g.sat;
 }
 
