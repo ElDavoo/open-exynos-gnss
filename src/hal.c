@@ -18,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "session.h"
+#include "supl.h"
 
 /* the open firmware if it is there, else the one from Samsung's gpsd */
 static const char *const firmware[] = { "/vendor/firmware/open-gnss-k140.bin", "/vendor/firmware/kepler-k140.bin" };
@@ -31,6 +32,7 @@ static struct {
 	pthread_mutex_t lock;
 	const GpsCallbacks *cb;
 	const GpsXtraCallbacks *xtra;
+	bool assisted;
 	int wake;
 	bool alive, wanted, download, asked;
 	pthread_t thread;
@@ -206,6 +208,73 @@ static int good_orbits(void)
 		n += kg_orbit(&s.eng.nav, sat, timeadd(t, 1200));
 	return n;
 }
+/* ---- current orbits over the network, if assisted GPS is switched on in Android ---- */
+#define SUPL_SERVER "supl.google.com:7275"
+#define SUPL_AGAIN  (2 * 3600)          /* s; the satellites change their orbits every two hours */
+static struct {
+	bool running, ready;            /* under g.lock */
+	gtime_t now;
+	eph_t eph[MAXPRNGPS];
+	double ion[8], next;
+	int n, fails;
+	char why[80];
+} supl;
+static void *supl_thread(void *arg)
+{
+	int n = kg_supl(SUPL_SERVER, supl.now, supl.eph, supl.ion, supl.why, sizeof(supl.why));
+
+	(void)arg;
+	pthread_mutex_lock(&g.lock);
+	supl.n = n;
+	supl.running = false;
+	supl.ready = true;
+	pthread_mutex_unlock(&g.lock);
+	wake();
+	return NULL;
+}
+static int fresh_orbits(void)           /* of GPS, neither calculated forward nor about to end */
+{
+	gtime_t t = now(NULL);
+	int n = 0;
+
+	for (int i = 0; t.time && i < MAXPRNGPS; i++) {
+		const eph_t *e = &s.eng.nav.nav.eph[satno(SYS_GPS, i + 1) - 1];
+
+		n += e->sat && !s.eng.nav.sigma[e->sat - 1] && fabs(timediff(e->toe, t)) < 7200;
+	}
+	return n;
+}
+static void supl_step(bool wanted)
+{
+	pthread_attr_t a;
+	pthread_t t;
+	bool ready, busy;
+
+	pthread_mutex_lock(&g.lock);
+	ready = supl.ready;
+	supl.ready = false;
+	busy = supl.running;
+	pthread_mutex_unlock(&g.lock);
+	if (ready && supl.n > 0) {
+		LOG("SUPL: %d orbits, %d of them new", supl.n, kg_orbits_merge(&s.eng.nav, supl.eph, supl.n, supl.ion, now(NULL)));
+		supl.fails = 0;
+		supl.next = kg_boottime() + SUPL_AGAIN;
+	} else if (ready) {
+		LOG("SUPL: %s", supl.why);
+		supl.next = kg_boottime() + (supl.fails++ < 3 ? 30 : 900);
+	}
+	if (busy || !wanted || !g.assisted || kg_boottime() < supl.next || !now(NULL).time || fresh_orbits() >= 24)
+		return;
+	supl.now = now(NULL);
+	supl.running = true;
+	pthread_attr_init(&a);
+	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+	if (pthread_create(&t, &a, supl_thread, NULL)) {
+		supl.running = false;
+		supl.next = kg_boottime() + 900;
+	}
+	pthread_attr_destroy(&a);
+}
 static void take_changes(void)
 {
 	pthread_mutex_lock(&g.lock);
@@ -264,6 +333,7 @@ static void run(void *arg)
 			;
 		take_changes();
 		wanted = g.wanted && s.fw;
+		supl_step(wanted);
 		if (wanted && good_orbits() < 20 && g.xtra && g.xtra->download_request_cb && kg_boottime() - last_download > 300) {
 			last_download = kg_boottime();
 			g.xtra->download_request_cb();
@@ -322,7 +392,7 @@ static int hal_init(GpsCallbacks *cb)
 	g.wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	g.alive = true;
 	if (cb->set_capabilities_cb)
-		cb->set_capabilities_cb(GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_ON_DEMAND_TIME);
+		cb->set_capabilities_cb(GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_MSB | GPS_CAPABILITY_ON_DEMAND_TIME);
 	if (cb->size >= sizeof(GpsCallbacks) && cb->set_system_info_cb)
 		cb->set_system_info_cb(&info);
 	g.thread = cb->create_thread_cb("kgnss", run, NULL);
@@ -365,7 +435,8 @@ static void hal_delete(GpsAidingData flags)
 }
 static int hal_mode(GpsPositionMode m, GpsPositionRecurrence r, uint32_t interval, uint32_t acc, uint32_t t)
 {
-	(void)m; (void)r; (void)acc; (void)t;
+	(void)r; (void)acc; (void)t;
+	g.assisted = m == GPS_POSITION_MODE_MS_BASED;   /* Android's switch for assisted GPS */
 	g.interval = interval < 1000 ? 1000 : interval;
 	return 0;
 }

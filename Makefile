@@ -17,5 +17,5 @@ $(OUT)/supl-test: test/supl.c $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC)
 test: $(OUT)/test ; $(OUT)/test test/orbits.rnx '2026 12 24 18 45 0'
 .PHONY: all test clean
 # for Android only
-$(OUT)/gps.default.so: $(OUT)/hal.o $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC) $(CFLAGS) -shared -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-soname,gps.default.so -Wl,-z,relro,-z,now $^ -llog -lm -o $@
+$(OUT)/gps.default.so: $(OUT)/hal.o $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC) $(CFLAGS) -shared -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,-soname,gps.default.so -Wl,-z,relro,-z,now $^ -llog -ldl -lm -o $@
 clean: ; rm -rf out

@@ -1,0 +1,136 @@
+diff --git a/hal/gnss/Gnss.cpp b/hal/gnss/Gnss.cpp
+index bd14f70..ec10a9d 100644
+--- a/hal/gnss/Gnss.cpp
++++ b/hal/gnss/Gnss.cpp
+@@ -31,6 +31,12 @@ constexpr int64_t k1024WeeksMs = 1024LL * 7 * 24 * 60 * 60 * 1000;
+ constexpr uint32_t kCapabilitiesMask =
+         GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_SINGLE_SHOT | GPS_CAPABILITY_ON_DEMAND_TIME;
+ 
++// open-exynos-gnss fetches the assistance data by itself. With MSB declared, the
++// framework tells it in setPositionMode() whether assisted GPS is switched on.
++constexpr uint32_t kOpenLibraryCapabilities = GPS_CAPABILITY_MSB;
++
++bool sOpenLibrary = false;
++
+ ndk::ScopedAStatus unsupported() {
+     return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
+ }
+@@ -126,7 +132,9 @@ int32_t Gnss::sYearOfHw = 0;
+ bool Gnss::sSvStatusEnabled = false;
+ bool Gnss::sNmeaEnabled = false;
+ 
+-Gnss::Gnss(const GpsInterface* gps) : mGps(gps) {}
++Gnss::Gnss(const GpsInterface* gps, bool openLibrary) : mGps(gps) {
++    sOpenLibrary = openLibrary;
++}
+ 
+ std::shared_ptr<IGnssCallback> Gnss::callback() {
+     std::lock_guard<std::mutex> lock(sMutex);
+@@ -142,7 +150,8 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
+     }
+     cb->gnssSetCapabilitiesCb(capabilities);
+     if (year != 0) {
+-        cb->gnssSetSystemInfoCb({.yearOfHw = year, .name = "Broadcom BCM4752"});
++        cb->gnssSetSystemInfoCb({
++                .yearOfHw = year, .name = sOpenLibrary ? "Samsung K140" : "Broadcom BCM4752"});
+     }
+ }
+ 
+@@ -435,15 +444,16 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
+ }
+ 
+ void Gnss::setCapabilitiesCb(uint32_t capabilities) {
++    const uint32_t mask = kCapabilitiesMask | (sOpenLibrary ? kOpenLibraryCapabilities : 0);
+     std::shared_ptr<IGnssCallback> cb;
+     {
+         std::lock_guard<std::mutex> lock(sMutex);
+-        sCapabilities = static_cast<int32_t>(capabilities & kCapabilitiesMask);
++        sCapabilities = static_cast<int32_t>(capabilities & mask);
+         cb = sCallback;
+     }
+     LOG(INFO) << "legacy capabilities 0x" << std::hex << capabilities << ", declared 0x"
+-              << (capabilities & kCapabilitiesMask);
+-    if (cb != nullptr) cb->gnssSetCapabilitiesCb(capabilities & kCapabilitiesMask);
++              << (capabilities & mask);
++    if (cb != nullptr) cb->gnssSetCapabilitiesCb(capabilities & mask);
+ }
+ 
+ void Gnss::acquireWakelockCb() {
+@@ -550,7 +560,8 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
+         cb = sCallback;
+     }
+     if (cb != nullptr) {
+-        cb->gnssSetSystemInfoCb({.yearOfHw = info->year_of_hw, .name = "Broadcom BCM4752"});
++        cb->gnssSetSystemInfoCb({
++                .yearOfHw = info->year_of_hw, .name = sOpenLibrary ? "Samsung K140" : "Broadcom BCM4752"});
+     }
+ }
+ 
+diff --git a/hal/gnss/Gnss.h b/hal/gnss/Gnss.h
+index e964e2f..7f55e23 100644
+--- a/hal/gnss/Gnss.h
++++ b/hal/gnss/Gnss.h
+@@ -42,7 +42,8 @@ class GnssPsds : public BnGnssPsds {
+  */
+ class Gnss : public BnGnss {
+   public:
+-    explicit Gnss(const GpsInterface* gps);
++    // openLibrary: the library is open-exynos-gnss, not Broadcom's
++    Gnss(const GpsInterface* gps, bool openLibrary);
+ 
+     ndk::ScopedAStatus setCallback(const std::shared_ptr<IGnssCallback>& callback) override;
+     ndk::ScopedAStatus close() override;
+diff --git a/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc b/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc
+index e95c3f8..6d04f79 100644
+--- a/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc
++++ b/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc
+@@ -2,8 +2,9 @@
+ # SPDX-FileCopyrightText: 2026 The LineageOS Project
+ # SPDX-License-Identifier: Apache-2.0
+ #
+-# The gps group gives access to the gpsd pipes in /data/vendor/gps
++# The gps group gives access to the gpsd pipes in /data/vendor/gps, inet to the
++# network for assisted GPS (only used by open-exynos-gnss)
+ service vendor.gnss-gtaxlwifi /vendor/bin/hw/android.hardware.gnss-service.gtaxlwifi
+     class hal
+     user system
+-    group system gps
++    group system gps inet
+diff --git a/hal/gnss/service.cpp b/hal/gnss/service.cpp
+index 5d3cf12..cc8484c 100644
+--- a/hal/gnss/service.cpp
++++ b/hal/gnss/service.cpp
+@@ -16,7 +16,7 @@ using ::aidl::android::hardware::gnss::Gnss;
+ 
+ namespace {
+ 
+-const GpsInterface* openLegacyGps() {
++const GpsInterface* openLegacyGps(bool* openLibrary) {
+     const hw_module_t* module;
+     int ret = hw_get_module(GPS_HARDWARE_MODULE_ID, &module);
+     if (ret != 0) {
+@@ -24,6 +24,8 @@ const GpsInterface* openLegacyGps() {
+         return nullptr;
+     }
+ 
++    *openLibrary = module->author != nullptr && std::string(module->author) == "ElDavoo";
++
+     hw_device_t* device;
+     ret = module->methods->open(module, GPS_HARDWARE_MODULE_ID, &device);
+     if (ret != 0) {
+@@ -41,12 +43,13 @@ int main() {
+     ABinderProcess_setThreadPoolMaxThreadCount(1);
+     ABinderProcess_startThreadPool();
+ 
+-    const GpsInterface* gps = openLegacyGps();
++    bool openLibrary = false;
++    const GpsInterface* gps = openLegacyGps(&openLibrary);
+     if (gps == nullptr) {
+         LOG(FATAL) << "no legacy GPS interface";
+     }
+ 
+-    auto gnss = ndk::SharedRefBase::make<Gnss>(gps);
++    auto gnss = ndk::SharedRefBase::make<Gnss>(gps, openLibrary);
+     const std::string instance = std::string(Gnss::descriptor) + "/default";
+     binder_status_t status = AServiceManager_addService(gnss->asBinder().get(), instance.c_str());
+     if (status != STATUS_OK) {

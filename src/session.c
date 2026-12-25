@@ -419,6 +419,23 @@ static int almanac_load(struct kg_nav *n, FILE *f, gtime_t now)
 	}
 	return used;
 }
+int kg_orbits_merge(struct kg_nav *n, const eph_t *eph, int count, const double *ion, gtime_t now)
+{
+	int used = 0;
+
+	for (int i = 0; i < count; i++) {
+		eph_t *o = &n->nav.eph[eph[i].sat - 1];
+
+		if (fabs(timediff(eph[i].toe, now)) > 86400 || (o->sat && !n->sigma[eph[i].sat - 1] && timediff(o->toe, eph[i].toe) >= 0))
+			continue;               /* what the satellite itself has sent, and is as new, stays */
+		*o = eph[i];
+		kg_orbit_new(n, o->sat);
+		used++;
+	}
+	if (norm(ion, 8) > 0)
+		memcpy(n->nav.ion_gps, ion, sizeof(n->nav.ion_gps));
+	return used;
+}
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 {
 	nav_t *all = calloc(1, sizeof(*all));

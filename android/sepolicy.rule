@@ -3,3 +3,17 @@ allow hal_gnss_default gnss_device chr_file { read write open getattr ioctl }
 allow hal_gnss_default vendor_firmware_file dir search
 allow hal_gnss_default vendor_firmware_file file { read open getattr map }
 allow hal_gnss_default gps_vendor_data_file file { rename unlink }
+# assisted GPS: a TLS connection to the SUPL server, only if it is switched on in Android's settings
+# (in a ROM: net_domain(hal_gnss_default) instead of the lines up to "node")
+allow hal_gnss_default hal_gnss_default { tcp_socket udp_socket } { create connect read write getattr setattr getopt setopt shutdown bind ioctl }
+allow hal_gnss_default dnsproxyd_socket sock_file write
+allow hal_gnss_default fwmarkd_socket sock_file write
+allow hal_gnss_default netd unix_stream_socket connectto
+allow hal_gnss_default netd fd use
+allow netd hal_gnss_default fd use
+allow netd hal_gnss_default { tcp_socket udp_socket } { read write getattr setattr getopt setopt }
+allow hal_gnss_default port_type tcp_socket name_connect
+allow hal_gnss_default port_type { tcp_socket udp_socket } name_bind
+allow hal_gnss_default node_type { tcp_socket udp_socket } node_bind
+allow hal_gnss_default system_security_cacerts_file dir { search read open getattr }
+allow hal_gnss_default system_security_cacerts_file file { read open getattr }

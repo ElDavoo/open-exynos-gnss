@@ -8,7 +8,7 @@ The core (`K140`, firmware `K140_TRK_RAM_4.0.28.a2`, device `/dev/gnss_ipc`) onl
 |---|---|---|
 | Programs | `gpsd` 4.8 MB, `gps.default.so` 240 KB, both closed | `gps.default.so` 635 KB, open; no daemon |
 | Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou |
-| Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received; no server, no network |
+| Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received, without a network; or, if assisted GPS is switched on in Android, current ones from a SUPL server |
 | Position | closed | Kalman filter on top of [RTKLIB](https://github.com/rtklibexplorer/RTKLIB) |
 
 The **firmware of the core** has an open replacement, too: [open-exynos-gnss-firmware](https://github.com/ElDavoo/open-exynos-gnss-firmware) (21 KB, MIT). The vendor's firmware works as well; it is not included, `scripts/extract-firmware.py` takes it out of the `gpsd` of your own device.
@@ -20,6 +20,7 @@ Tested on one SM-T585, indoors at a window, in December 2026, with the open firm
 - GPSTest shows a position 28 s after the start, with 10 of 11 satellites (GPS and BeiDou), without any download: most orbits were calculated from those of some hours before
 - Command line runs with current orbits: first position after 10 to 30 s, 12 to 16 satellites, scatter 3 to 6 m. The mean positions are within about 10 m of those with Samsung's firmware at the same window; at another window with strong reflections both kinds of runs differed among themselves by 25 to 40 m
 - Orbits calculated forward by the device (`src/predict.c`), against what the satellites sent later: GPS and BeiDou 45 m after 16 hours and 200 to 250 m after 2.5 days (3D, median), clocks 1 to 3 m. GLONASS 110 m and 500 m. The position of the Earth's pole, which this needs, is found from four received orbits to 0.01 seconds of arc
+- Assisted GPS (SUPL, `src/supl.c`): all 32 GPS orbits in about one second. In Android, with all stored orbits deleted, the first position came after 28, 45 and 58 s, and once not within 110 s; without assistance never within 110 s (4 of 4). The server sends GPS only, and few GPS satellites can be seen from that window. With older orbits of its own the library needs 25 to 33 s without any network
 - Works again after deep sleep, 3 of 3 times, with a position after 17 to 20 s
 - The week of GPS (1024 weeks, next rollover in 2038) is completed with BeiDou's full week number or, without it, with the date of the software. A wrong clock of the system does not matter: tested with one hour off (first position after 34 s) and without any clock (time and week found, but too few satellites for a position in that test)
 - Runs in Android's GNSS service with SELinux enforcing
@@ -31,17 +32,24 @@ Not tested or missing:
 - Outdoors, moving (only simulated), and over many hours; battery use
 - Heights can be wrong by 40 m at a window, where most satellites are on one side
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
-- Galileo, QZSS and SBAS; raw measurements for apps (`GnssMeasurement`); SUPL/A-GNSS
+- Galileo, QZSS and SBAS; raw measurements for apps (`GnssMeasurement`)
 
 ## Devices with this chip
 
 The Exynos 7870 (`universal7870`) is in the Samsung Galaxy Tab A 10.1 2016 (SM-T580, **SM-T585**), J7 2016 (SM-J710), J7 Prime (SM-G610), A3 2017 (SM-A320), J5 2017 (SM-J530), J7 2017 / J7 Pro (SM-J730), J7 Nxt / Core (SM-J701), J6 (SM-J600), A6 2018 (SM-A600) and M10 (SM-M105). **Only the SM-T585 was tested.** The others should have the same GNSS core, if they do not use a separate GPS chip (as the SM-T580 does, from Broadcom). Reports are welcome.
+
+## Assisted GPS and privacy
+
+Usual SUPL clients send the mobile phone cell and the number of the SIM card (IMSI) to the server. This one sends the same invented cell and number from every device, and never the position: Google's server delivers the orbits of all satellites anyway. The server sees the IP address, as with every connection. The connection is encrypted, and the certificate of the server is checked.
+
+It asks only while an app uses GPS, only if "assisted GPS" is on (`settings get global assisted_gps_enabled`), and at most every two hours. Android tells this to the library only if the GPS service declares the capability `MSB`, and the service needs the group `inet` and network rights in SELinux, see `android/sepolicy.rule` and `android/lineageos-gnss-service.patch` (for the service of the LineageOS port).
 
 ## Parts
 
 - [`PROTOCOL.md`](PROTOCOL.md): how to talk to the core: start, frames ("BETP"), search list, measurements, navigation data
 - `src/betp.c`, `session.c`, `list.c`: the protocol
 - `src/nav.c`, `engine.c`: orbits and position
+- `src/supl.c`: the SUPL client, 400 lines, no other dependency than the device's `libssl`
 - `src/hal.c`: the Android library with the classic `hardware/gps.h` interface
 - `src/kgnss-cli.c`: a command line program for Linux and Android
 - `src/test.c`: tests with simulated satellites

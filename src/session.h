@@ -35,6 +35,7 @@ void kg_session_list(struct kg_session *s);
 bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n);      /* for research */
 bool kg_orbits_save(const struct kg_nav *n, const char *path);
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now);     /* RINEX: our own, or public ones */
+int kg_orbits_merge(struct kg_nav *n, const eph_t *eph, int count, const double *ion, gtime_t now);     /* from supl.c */
 void kg_record(struct kg_session *s, int type, const void *d, size_t n);
 double kg_boottime(void);
 bool kg_hint_zone(struct kg_engine *e, const char *zone);       /* rough position from a time zone, "Europe/Rome" */
