@@ -2,12 +2,66 @@
 /* Runs a recording of the core's traffic through the engine. usage: replay CAPTURE [LAT LON ALT] [-T 'Y M D H M S'] [-z TIMEZONE] [-o orbits.rnx] [-v] [-d] */
 #include "session.h"
 #include <math.h>
+#define SQR(x) ((x) * (x))
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static int cmp(const void *a, const void *b) { double x = *(double *)a - *(double *)b; return x < 0 ? -1 : x > 0; }
 
+/* -b: what each satellite's pseudorange deviates at the known place, with all corrections; summed up here */
+static double dev[MAXSAT + 1], devn[MAXSAT + 1], dev2[MAXSAT + 1];
+static void deviate(struct kg_engine *e, const double *ref, const double *rpos)
+{
+	obsd_t o[KG_MAXMEAS];
+	double rs[6 * KG_MAXMEAS], dts[2 * KG_MAXMEAS], var[KG_MAXMEAS], v[KG_MAXMEAS], base = 0, w = 0;
+	int svh[KG_MAXMEAS], n = 0;
+	gtime_t t = kg_time(e, e->clock);
+
+	for (int i = 0; i < e->nmeas; i++) {
+		struct kg_meas *m = &e->meas[i];
+		struct kg_view look;
+
+		if (!m->sat || !(m->flags & 0x20) || m->cn0 < 18 || !kg_orbit(&e->nav, m->sat, t) || !kg_look(e, m->sat, t, ref, &look))
+			continue;
+		memset(&o[n], 0, sizeof(o[n]));
+		o[n].time = t;
+		o[n].sat = m->sat;
+		o[n].code[0] = satsys(m->sat, NULL) == SYS_CMP ? CODE_L2I : CODE_L1C;
+		o[n].P[0] = CLIGHT * (look.delay + remainder(time2gpst(t, NULL) + m->trx - look.delay - m->ttx, 1));
+		n++;
+	}
+	if (!n)
+		return;
+	satposs(t, o, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
+	for (int i = 0; i < n; i++) {
+		double los[3], azel[2], r = geodist(rs + 6 * i, ref, los), ion = 0, tro = 0, x, f = sat2freq(o[i].sat, o[i].code[0], &e->nav.nav);
+		int sys = satsys(o[i].sat, NULL);
+
+		satazel(rpos, los, azel);
+		ionocorr(t, &e->nav.nav, o[i].sat, rpos, azel, IONOOPT_BRDC, &ion, &x);
+		tropcorr(t, &e->nav.nav, rpos, azel, TROPOPT_SAAS, &tro, &x);
+		v[i] = o[i].P[0] - (r - CLIGHT * dts[2 * i] + ion * SQR(FREQL1 / f) + tro) - (sys == SYS_GLO ? 0 : CLIGHT * e->nav.nav.eph[o[i].sat - 1].tgd[0]);
+		if (sys == SYS_GPS)
+			base += v[i], w++;
+	}
+	if (w >= 3 && getenv("CLOCK"))
+		printf("CLOCK %.6f %.2f\n", (double)(e->clock) / KG_TICK, base / w);
+	for (int i = 0; w >= 3 && i < n; i++) {
+		double d = v[i] - base / w;
+
+		dev[o[i].sat] += d;
+		dev2[o[i].sat] += d * d;
+		devn[o[i].sat]++;
+	}
+}
+static double slot_value(const struct kg_engine *e, int sat, int sigma)
+{
+	for (int k = 0; k < KG_SLOTS; k++)
+		if (sat && e->slot[k].sat == sat)
+			return sigma ? sqrt(e->P[X_M + k][X_M + k]) : e->x[X_M + k];
+	return 0;
+}
 int main(int argc, char **argv)
 {
 	FILE *f = argc > 1 ? fopen(argv[1], "rb") : NULL;
@@ -41,6 +95,21 @@ int main(int argc, char **argv)
 	}
 	kg_engine_init(&e);
 	kg_hint_zone(&e, zone);
+	if (fread(h, 1, 16, f) == 16 && h[2] == 7) {    /* a recording of kgnss -r: with its start conditions */
+		double d[6];
+
+		if (fread(d, 1, sizeof(d), f) != sizeof(d))
+			return 1;
+		start.time = d[0];
+		start.sec = d[1];
+		if (d[5] > 0) {
+			memcpy(e.hint, d + 2, 3 * sizeof(double));
+			e.hint_unc = d[5];
+			e.hinted = true;
+		}
+	} else {
+		rewind(f);
+	}
 	if (rnx)                                /* public orbits instead of those in the recording */
 		printf("%d orbits from the file; ", kg_orbits_load(&e.nav, rnx, start));
 	while (fread(h, 1, 16, f) == 16) {
@@ -74,14 +143,17 @@ int main(int argc, char **argv)
 					kg_set_time(&e, 0, start);
 				bool ok = kg_engine_epoch(&e, m.data, m.len);
 
+				if (have)
+					deviate(&e, ref, rpos);
+
 				if (detail && e.run)
 					for (int i = 0; i < e.nmeas; i++) {
 						char id[16] = "-";
 
 						if (e.meas[i].sat)
 							satno2id(e.meas[i].sat, id);
-						printf("   %3d %s flags %x CN0 %.0f el %.0f residual %.1f sigma %.1f %s Doppler %.0f rate %.3f %.2f epoch %d\n", e.meas[i].num, id, e.meas[i].flags,
-						       e.meas[i].cn0, e.meas[i].el, e.meas[i].res, e.meas[i].sg, e.meas[i].used ? "used" : "-", e.meas[i].freq, e.meas[i].rr, e.meas[i].rs, e.epochs);
+						printf("   %3d %s flags %x CN0 %.0f el %.0f residual %.1f sigma %.1f %s Doppler %.0f rate %.3f %.2f epoch %d echo %.0f+-%.0f\n", e.meas[i].num, id, e.meas[i].flags,
+						       e.meas[i].cn0, e.meas[i].el, e.meas[i].res, e.meas[i].sg, e.meas[i].used ? "used" : "-", e.meas[i].freq, e.meas[i].rr, e.meas[i].rs, e.epochs, slot_value(&e, e.meas[i].sat, 0), slot_value(&e, e.meas[i].sat, 1));
 					}
 				if (!ok)
 					continue;
@@ -109,6 +181,15 @@ int main(int argc, char **argv)
 		printf("; error/accuracy 68 %%: %.2f", pull[nd * 68 / 100]);
 		qsort(up, nd, sizeof(*up), cmp);
 		printf("; distance median %.1f m, 68 %% %.1f m, 95 %% %.1f m, worst %.1f m; height %.1f m", dist[nd / 2], dist[nd * 68 / 100], dist[nd * 95 / 100], dist[nd - 1], up[nd / 2]);
+	}
+	printf("\n");
+	for (int i = 1; have && i <= MAXSAT; i++) {
+		char id[16];
+
+		if (devn[i] < 10)
+			continue;
+		satno2id(i, id);
+		printf("%s:%.0f+-%.0f ", id, dev[i] / devn[i], sqrt(dev2[i] / devn[i] - SQR(dev[i] / devn[i])));
 	}
 	printf("\n");
 	kg_engine_free(&e);

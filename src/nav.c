@@ -55,7 +55,8 @@ void kg_glo_slots(struct kg_nav *n, gtime_t t, const double *pos)
 		const geph_t *g = &n->nav.geph[i];
 		double rs[3], dts, var, los[3], azel[2], llh[3];
 
-		if (!g->sat || g->frq < -7 || g->frq > 6 || !kg_orbit(n, g->sat, t))
+		/* two satellites share each channel, on opposite sides of the Earth: old orbits tell them apart, too */
+		if (!g->sat || g->frq < -7 || g->frq > 6 || fabs(timediff(g->toe, t)) > 4 * 3600)
 			continue;
 		geph2pos(t, g, rs, &dts, &var);
 		if (geodist(rs, pos, los) <= 0)
@@ -275,6 +276,39 @@ static int glo_message(struct kg_nav *n, int num, int str, const uint32_t *w, un
 	return g.sat;
 }
 
+/*
+ * GPS sends its week modulo 1024, BeiDou the full number (13 bits, good until 2163). Returns the GPS week that a message tells, or -1. 'after' is a
+ * week that is certainly past, for example that of the build: it chooses the era for the next 19.6 years
+ */
+int kg_week(const uint8_t *d, size_t len, int after)
+{
+	uint8_t b[64] = { 0 };
+	uint32_t w, x;
+
+	if (len < 28)
+		return -1;
+	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));
+	if (b[4] >= 1 && b[4] <= 32 && b[5] == 1) {     /* subframe 1: the first 10 bits of the third word */
+		w = get32(b + 24);
+		if (!(b[6] & 4) || w == 0x01010101 || !gps_word(w, &x))
+			return -1;
+		x >>= 14;
+		return after + (int)((x + 1024 - (uint32_t)after % 1024) % 1024);
+	}
+	if (b[4] >= 144 && b[4] < 193 && b[5] == 1) {   /* D1, subframe 1: bits 61 to 73 are the week, the third word begins with them after the clock's age */
+		uint32_t a, c;
+		int week;
+
+		/* word 2: SOW (12 bits), SatH1, AODC (5), URAI (4); word 3: week (13) */
+		w = get32(b + 24) & 0x3fffffff;
+		a = get32(b + 20) & 0x3fffffff;
+		if ((b[6] & 6) != 6 || !bds_word(2, w, &x) || !bds_word(1, a, &c))
+			return -1;
+		week = (int)(x >> 17 & 0x1fff) + 1356;
+		return week >= after && week < after + 1024 ? week : -1;
+	}
+	return -1;
+}
 int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now)
 {
 	uint8_t b[64] = { 0 };

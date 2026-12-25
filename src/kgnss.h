@@ -36,6 +36,7 @@ struct kg_nav {
 void kg_nav_init(struct kg_nav *n);
 void kg_nav_free(struct kg_nav *n);
 /* one 0x51 message; now: about the current time. Returns the satellite (RTKLIB number) with a new orbit, or 0 */
+int kg_week(const uint8_t *d, size_t len, int after);
 int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now);
 int kg_sat(const struct kg_nav *n, int num);            /* number of the core -> RTKLIB, 0 = unknown */
 int kg_num(const struct kg_nav *n, int sat);            /* RTKLIB -> number of the core */

@@ -75,7 +75,8 @@ static gtime_t sent(int num, double t, gtime_t near)
 	/* leap seconds: those of now, not of 1970 */
 	if (num >= 70 && num <= 83)
 		base = timeadd((gtime_t){ 0 }, -10800 + timediff(near, gpst2utc(near)));
-	d = fmod(timediff(near, base), period) - t;
+	/* whole seconds first: a difference of 1.5e9 s as one double is only good to 0.24 us, 71 m */
+	d = fmod(difftime(near.time, base.time), period) + (near.sec - base.sec) - t;
 	d -= period * floor(d / period + 0.5);
 	return timeadd(near, -d);
 }

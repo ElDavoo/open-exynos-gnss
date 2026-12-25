@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* kgnss: runs the core from the command line. Needs the modem started and nobody else on /dev/gnss_ipc.
- * usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-q] */
+ * usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-r RECORDING] [-q] */
 #include "session.h"
 #include <math.h>
 #include <stdlib.h>
@@ -11,16 +11,59 @@
 static bool quiet;
 static double t0, first = -1;
 static void out(void *a, const char *t) { (void)a; printf("%8.2f %s\n", kg_boottime() - t0, t); fflush(stdout); }
+/* -S SECONDS: pretend that the system's clock is wrong; -S none: that there is none */
+static double wrong;
+static bool no_clock;
 static gtime_t now(void *a)
 {
 	struct timespec t;
-	gtime_t g;
+	gtime_t g = { 0 };
 
 	(void)a;
+	if (no_clock)
+		return g;
 	clock_gettime(CLOCK_REALTIME, &t);
 	g.time = t.tv_sec;
 	g.sec = t.tv_nsec * 1e-9;
-	return utc2gpst(g);
+	return timeadd(utc2gpst(g), wrong);
+}
+/* -d LAT LON ALT: we are here. Shows for each satellite by how much it is off, in m, against the strongest GPS satellite, and its Doppler in Hz */
+static double here[3];
+static void deviations(struct kg_session *s)
+{
+	struct kg_engine *e = &s->eng;
+	gtime_t t = kg_time(e, e->clock);
+	double ref = 0, dref = 0, best = 0, d[KG_MAXMEAS], f[KG_MAXMEAS];
+	char b[600];
+	int n = 0;
+
+	if (!t.time)
+		return;
+	for (int i = 0; i < e->nmeas; i++) {
+		struct kg_meas *m = &e->meas[i];
+		struct kg_view v;
+
+		d[i] = 1e9;
+		if (!m->sat || !(m->flags & 0x20) || !kg_look(e, m->sat, t, here, &v))
+			continue;
+		/* whole seconds are the difference of the time systems */
+		d[i] = fmod(time2gpst(t, NULL) + m->trx - v.delay - m->ttx + 86400 * 8, 1);
+		f[i] = m->freq - v.freq;
+		if (m->num <= 32 && m->cn0 > best) {
+			best = m->cn0;
+			ref = d[i];
+			dref = f[i];
+		}
+	}
+	for (int i = 0; best && i < e->nmeas && n < 520; i++)
+		if (d[i] < 1e8) {
+			double x = d[i] - ref;
+
+			x -= floor(x + 0.5);
+			n += snprintf(b + n, sizeof(b) - n, " %d:%.0f/%.0f", e->meas[i].num, x * CLIGHT, f[i] - dref);
+		}
+	if (n)
+		printf("%8.2f OFF%s\n", kg_boottime() - t0, b);
 }
 static void epoch(void *a, struct kg_session *s)
 {
@@ -53,6 +96,8 @@ static void epoch(void *a, struct kg_session *s)
 		else
 			printf("%8.2f POS %.7f %.7f %.1f accuracy %.1f m, height %.1f m, speed %.2f m/s, clock %.3f ppm%s\n", kg_boottime() - t0, f->lat, f->lon, f->alt, f->hacc, f->vacc, hypot(f->ve, f->vn), f->drift * 1e6, s->eng.still ? ", still" : "");
 	}
+	if (here[0])
+		deviations(s);
 	fflush(stdout);
 }
 int main(int argc, char **argv)
@@ -64,18 +109,35 @@ int main(int argc, char **argv)
 	t0 = kg_boottime();
 	kg_engine_init(&s.eng);
 	if (argc < 2 || !kg_session_firmware(&s, argv[1])) {
-		fprintf(stderr, "usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-q]\n");
+		fprintf(stderr, "usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-r RECORDING] [-q]\n");
 		return 1;
 	}
+	for (int i = 2; i + 1 < argc; i++)
+		if (!strcmp(argv[i], "-S")) {
+			no_clock = !strcmp(argv[i + 1], "none");
+			wrong = atof(argv[i + 1]);
+		}
 	for (int i = 2; i < argc; i++) {
 		if (!strcmp(argv[i], "-t") && i + 1 < argc) seconds = atof(argv[++i]);
 		else if (!strcmp(argv[i], "-o") && i + 1 < argc) printf("%d orbits\n", kg_orbits_load(&s.eng.nav, argv[++i], now(NULL)));
 		else if (!strcmp(argv[i], "-w") && i + 1 < argc) save = argv[++i];
 		else if (!strcmp(argv[i], "-x") && i + 1 < argc) extra = argv[++i];
 		else if (!strcmp(argv[i], "-c")) s.chat = true;
+		else if (!strcmp(argv[i], "-r") && i + 1 < argc) s.record = fopen(argv[++i], "wb");
 		else if (!strcmp(argv[i], "-q")) quiet = true;
 		else if (!strcmp(argv[i], "-z") && i + 1 < argc) kg_hint_zone(&s.eng, argv[++i]);
-		else if (!strcmp(argv[i], "-p") && i + 4 < argc) kg_set_position(&s.eng, atof(argv[i + 1]), atof(argv[i + 2]), atof(argv[i + 3]), atof(argv[i + 4])), i += 4;
+		else if (!strcmp(argv[i], "-d") && i + 3 < argc) {
+			double p[3] = { atof(argv[i + 1]) * D2R, atof(argv[i + 2]) * D2R, atof(argv[i + 3]) };
+
+			pos2ecef(p, here);
+			i += 3;
+		} else if (!strcmp(argv[i], "-p") && i + 4 < argc) kg_set_position(&s.eng, atof(argv[i + 1]), atof(argv[i + 2]), atof(argv[i + 3]), atof(argv[i + 4])), i += 4;
+	}
+	{
+		gtime_t t = now(NULL);
+		double d[6] = { (double)t.time, t.sec, s.eng.hint[0], s.eng.hint[1], s.eng.hint[2], s.eng.hinted ? s.eng.hint_unc : 0 };
+
+		kg_record(&s, 7, d, sizeof(d));
 	}
 	for (int tries = 0; tries < 5 && kg_boottime() - t0 < seconds; tries++) {
 		if (!kg_session_start(&s)) {
@@ -102,6 +164,8 @@ int main(int argc, char **argv)
 		}
 	}
 	kg_session_stop(&s);
+	if (s.record)
+		fclose(s.record);
 	if (save)
 		printf("orbits %s\n", kg_orbits_save(&s.eng.nav, save) ? "saved" : "not saved");
 	printf("first position: %.1f s\n", first);

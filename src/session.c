@@ -15,6 +15,8 @@
 #include "zones.h"
 
 #define DEVICE "/dev/gnss_ipc"
+/* a week that is over for certain (13 December 2026): the era of the GPS weeks begins here, right until 2046. To be raised now and then */
+#define KG_WEEK 2449
 #define IOC_RESET _IO('K', 0)
 #define IOC_LOAD _IO('K', 1)
 #define IOC_BCMD _IO('K', 3)
@@ -94,8 +96,14 @@ bool kg_session_start(struct kg_session *s)
 	s->seq = 0;
 	s->sent = s->corrected = 0;
 	if (s->eng.run) {
+		double p[3];
+
 		s->eng.coff = s->eng.x[X_D] / CLIGHT;
 		s->eng.cunc = 800;              /* the crystal follows the temperature */
+		if (s->eng.fix.hacc > 0 && s->eng.fix.hacc < 1000) {    /* the position stays known, too */
+			ecef2pos(s->eng.x, p);
+			kg_set_position(&s->eng, p[0] * R2D, p[1] * R2D, p[2], 1000);
+		}
 	}
 	s->eng.run = false;
 	s->eng.g0.time = 0;
@@ -105,8 +113,10 @@ bool kg_session_start(struct kg_session *s)
 		say(s, "%s: %s", DEVICE, strerror(errno));
 		return false;
 	}
+	kg_record(s, 4, NULL, 0);
 	ioctl(s->fd, IOC_RESET, 0);
-	usleep(30000);
+	usleep(s->lost_clock ? 1500000 : 30000);        /* the crystal needs a pause then */
+	s->lost_clock = false;
 	for (uint8_t b[4096]; read(s->fd, b, sizeof(b)) > 0;)
 		;
 	if (!command(s, 0, 0x21, 0, 0, NULL) || !command(s, 0, 0x22, 0, 0, &id))
@@ -126,6 +136,14 @@ bool kg_session_start(struct kg_session *s)
 void kg_session_stop(struct kg_session *s)
 {
 	if (s->fd >= 0) {
+		double t = kg_boottime();
+
+		/* our firmware turns the radio part and the crystal off itself; it looks for messages once per second */
+		s->over = false;
+		if (s->ours && s->ready && !s->again && send_message(s, 0x50, "\x08\0\0\0\0\0\0\0", 8))
+			while (!s->over && kg_boottime() - t < 1.3 && kg_session_step(s, 50, -1))
+				;
+		usleep(s->over ? 5000 : 0);
 		ioctl(s->fd, IOC_RESET, 0);
 		close(s->fd);
 	}
@@ -143,13 +161,21 @@ void kg_session_list(struct kg_session *s)
 	size_t n = kg_list(&s->eng, clock_now(s), ++s->seq, b, sizeof(b));
 
 	send_message(s, 0x13, b, n);
+	if (s->ours) {                          /* our own firmware also wants to know how well our position is known, in m */
+		double unc;
+		bool some = kg_where(&s->eng, &unc);
+		uint32_t m = !some ? 20000000 : s->eng.run ? 50 + 3 * fmin(s->eng.fix.hacc, 5000) : fmin(unc, 2e7);
+		uint8_t w[12] = { 12, 0, 0, 0, m, m >> 8, m >> 16, m >> 24, s->eng.run };
+
+		send_message(s, 0x54, w, sizeof(w));
+	}
 	s->sent = kg_boottime();
 }
 static void rough_time(struct kg_session *s)
 {
 	gtime_t t = { 0 };
 
-	if (s->eng.run || !s->now || !s->clock)
+	if (s->eng.run || !s->now || !s->clock || s->right_week)
 		return;
 	t = s->now(s->arg);
 	if (t.time) {
@@ -178,6 +204,10 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 		break;
 	case 0x4d:
 		say(s, "firmware %.*s", (int)m->len - 4, m->data + 4);
+		s->ours = m->len > 16 && !memcmp(m->data + 4, "open-exynos", 11);
+		break;
+	case 0x50:                              /* only our own firmware: the answer to the same message */
+		s->over = true;
 		break;
 	case 0x4e:
 		if (!s->ready) {
@@ -187,11 +217,26 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 			kg_session_list(s);
 		}
 		break;
+	case 0x4f:                              /* only our own firmware: it has lost its clock */
+		say(s, "the core has lost its clock");
+		s->again = s->lost_clock = true;
+		break;
 	case 0x51: {
 		char id[16];
 		gtime_t t = kg_time(&s->eng, s->eng.clock ? s->eng.clock : clock_now(s));
-		int sat;
+		int sat, week = kg_week(m->data, m->len, KG_WEEK), have = -1;
 
+		if (t.time)
+			time2gpst(t, &have);
+		if (week >= 0 && week == s->week && abs(week - have) > 1) {     /* twice the same: the system's clock is wrong, or there is none */
+			say(s, "the satellites say week %d", week);
+			s->right_week = true;
+			t = gpst2time(week, 302400);
+			if (!s->eng.run)
+				kg_set_time(&s->eng, clock_now(s), t);  /* the time of the week follows from the next measurement */
+		}
+		if (week >= 0)
+			s->week = week;
 		if (!t.time)
 			break;
 		sat = kg_nav_message(&s->eng.nav, m->data, m->len, t);
@@ -233,6 +278,18 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 	}
 }
 
+/* the format of the recordings: 16 bytes (type in byte 2: 0 from the core, 4 reset, 7 start: GPS time, position hint and its uncertainty; length; ns), data */
+void kg_record(struct kg_session *s, int type, const void *d, size_t n)
+{
+	uint8_t h[16] = { 0, 0, type, 0, n, n >> 8, n >> 16, n >> 24 };
+	uint64_t ns = kg_boottime() * 1e9;
+
+	if (!s->record)
+		return;
+	memcpy(h + 8, &ns, 8);
+	fwrite(h, 1, 16, s->record);
+	fwrite(d, 1, n, s->record);
+}
 bool kg_session_step(struct kg_session *s, int timeout_ms, int wake)
 {
 	struct pollfd p[2] = { { .fd = s->fd, .events = POLLIN }, { .fd = wake, .events = POLLIN } };
@@ -250,6 +307,7 @@ bool kg_session_step(struct kg_session *s, int timeout_ms, int wake)
 			struct kg_msg m;
 
 			s->heard = kg_boottime();
+			kg_record(s, 0, b, n);
 			kg_push(&s->ps, b, n);
 			while (kg_next(&s->ps, &m)) {
 				if (m.mid == 0x3d && !s->ready && m.len == 13)
@@ -318,7 +376,7 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 
 		satsys(all->geph[i].sat, &prn);
 		o = &n->nav.geph[prn - 1];
-		if (fabs(timediff(all->geph[i].toe, now)) < 3600 &&
+		if (fabs(timediff(all->geph[i].toe, now)) < 3 * 3600 &&   /* good enough to search; positions need newer ones */
 		    (!o->sat || fabs(timediff(all->geph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
 			used += !o->sat;
 			*o = all->geph[i];

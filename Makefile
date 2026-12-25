@@ -8,6 +8,8 @@ KG = betp nav engine list session
 all: $(OUT)/replay $(OUT)/kgnss
 $(OUT)/rtk_%.o: $(R)/%.c ; @mkdir -p $(OUT); $(CC) $(CFLAGS) $(DEF) -w -c $< -o $@
 $(OUT)/%.o: src/%.c src/kgnss.h src/session.h ; @mkdir -p $(OUT); $(CC) $(CFLAGS) $(DEF) -Wall -Wextra -c $< -o $@
+$(OUT)/sdr.o: src/sdr.c src/sdr.h src/kgnss.h ; @mkdir -p $(OUT); $(CC) $(CFLAGS) -O3 -ffast-math $(DEF) -Wall -Wextra -c $< -o $@
+$(OUT)/sdr-file: $(OUT)/sdr-file.o $(OUT)/sdr.o $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC) $(CFLAGS) $(LDFLAGS) -Wl,--gc-sections $^ -lm -lpthread -o $@
 $(OUT)/replay: $(OUT)/replay.o $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC) $(CFLAGS) -Wl,--gc-sections $^ -lm -o $@
 $(OUT)/kgnss: $(OUT)/kgnss-cli.o $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC) $(CFLAGS) $(LDFLAGS) -Wl,--gc-sections $^ -lm -o $@
 $(OUT)/test: $(OUT)/test.o $(KG:%=$(OUT)/%.o) $(RTK:%=$(OUT)/rtk_%.o) ; $(CC) $(CFLAGS) $(LDFLAGS) -Wl,--gc-sections $^ -lm -o $@

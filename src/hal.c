@@ -19,7 +19,8 @@
 #include <unistd.h>
 #include "session.h"
 
-#define FIRMWARE "/vendor/firmware/kepler-k140.bin"
+/* the open firmware if it is there, else the one from Samsung's gpsd */
+static const char *const firmware[] = { "/vendor/firmware/open-gnss-k140.bin", "/vendor/firmware/kepler-k140.bin" };
 #define DATA "/data/vendor/gps/"
 #define ORBITS DATA "orbits.rnx"
 #define STATE DATA "state.txt"
@@ -248,8 +249,11 @@ static void run(void *arg)
 	s.log = log_line;
 	s.now = now;
 	s.epoch = epoch;
-	if (!kg_session_firmware(&s, FIRMWARE))
-		LOG("%s: %s", FIRMWARE, strerror(errno));
+	for (size_t i = 0; !s.fw && i < sizeof(firmware) / sizeof(*firmware); i++)
+		if (kg_session_firmware(&s, firmware[i]))
+			LOG("firmware %s, %zu bytes", firmware[i], s.fwlen);
+	if (!s.fw)
+		LOG("no firmware in /vendor/firmware");
 	load();
 	while (g.alive) {
 		uint64_t n;
