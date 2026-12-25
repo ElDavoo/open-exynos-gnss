@@ -1,4 +1,5 @@
-# Keeps orbits.rnx on the branch "orbits" up to date: a small file that Android downloads by itself for a fast first position
+# Keeps orbits.rnx on the branch "orbits" up to date: a small file that Android downloads by itself for a fast first position. With the predictions it is good
+# for a day, so it does not matter that GitHub runs scheduled jobs late
 name: orbits
 on:
   schedule: [{ cron: '7,37 * * * *' }]
@@ -10,11 +11,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 -I scripts/fetch-orbits.py /tmp/orbits.rnx
+      - run: pip install --quiet numpy
+      - run: |
+          python3 -I scripts/fetch-orbits.py /tmp/now.rnx /tmp/prediction.sp3
+          python3 scripts/predict-orbits.py /tmp/now.rnx /tmp/prediction.sp3 /tmp/orbits.rnx || cp /tmp/now.rnx /tmp/orbits.rnx
+          test "$(stat -c %s /tmp/orbits.rnx)" -lt 1000000      # Android takes no more
       - run: |
           git checkout -q --orphan orbits && git rm -rfq --cached . && git clean -fdxq
           cp /tmp/orbits.rnx .
-          printf 'Current broadcast orbits of GPS, GLONASS and BeiDou, refreshed every half hour.\nSource: International GNSS Service (IGS), BKG data centre.\n' > README.md
+          printf 'Orbits of GPS, GLONASS and BeiDou for Android (PSDS) in the open RINEX format: the current broadcast ones, and predictions of GPS and GLONASS for the next 24 hours.\n\nSources: International GNSS Service (IGS), BKG data centre; ultra rapid orbits of GFZ Potsdam (GPS and GLONASS), converted by scripts/predict-orbits.py.\n' > README.md
           git add orbits.rnx README.md
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qm 'Current orbits'
           git push -qf origin orbits

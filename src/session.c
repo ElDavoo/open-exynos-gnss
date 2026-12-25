@@ -364,7 +364,7 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 		int sys = satsys(all->eph[i].sat, NULL);
 		eph_t *o = &n->nav.eph[all->eph[i].sat - 1];
 
-		if ((sys == SYS_GPS || sys == SYS_CMP) && fabs(timediff(all->eph[i].toe, now)) < 4 * 3600 &&
+		if ((sys == SYS_GPS || sys == SYS_CMP) && fabs(timediff(all->eph[i].toe, now)) < 24 * 3600 &&      /* old ones are good for the search; kg_orbit() decides about positions */
 		    (!o->sat || fabs(timediff(all->eph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
 			used += !o->sat;
 			*o = all->eph[i];
