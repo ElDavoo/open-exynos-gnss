@@ -76,7 +76,7 @@ bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t)
 {
 	int prn, sys = satsys(sat, &prn);
 
-	if (!sys)
+	if (!sys || n->sigma[sat - 1] >= 1000)          /* only an almanac */
 		return false;
 	if (sys == SYS_GLO)
 		return n->nav.geph[prn - 1].sat && fabs(timediff(n->nav.geph[prn - 1].toe, t)) < MAXDTOE_GLO;

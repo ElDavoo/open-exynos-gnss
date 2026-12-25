@@ -165,6 +165,12 @@ void kg_session_list(struct kg_session *s)
 		double unc;
 		bool some = kg_where(&s->eng, &unc);
 		uint32_t m = !some ? 20000000 : s->eng.run ? 50 + 3 * fmin(s->eng.fix.hacc, 5000) : fmin(unc, 2e7);
+		float worst = 0;                /* errors of the orbits shift the satellites like a wrong position */
+
+		for (int i = 0; i < MAXSAT; i++)
+			if (s->eng.nav.sigma[i] > worst)
+				worst = s->eng.nav.sigma[i];
+		m = fmin(hypot(m, worst), 2e7);
 		uint8_t w[12] = { 12, 0, 0, 0, m, m >> 8, m >> 16, m >> 24, s->eng.run };
 
 		send_message(s, 0x54, w, sizeof(w));
@@ -359,6 +365,52 @@ bool kg_orbits_save(const struct kg_nav *n, const char *path)
 	return !rename(tmp, path);
 }
 
+/* The almanac of GPS in the YUMA format, as the US Coast Guard publishes it: good to some km for weeks. Only to find satellites, and only if nothing better is known */
+static int almanac_load(struct kg_nav *n, FILE *f, gtime_t now)
+{
+	static const char *const name[] = { "ID", "Health", "Ecc", "Time of", "Orbital", "Rate", "SQRT", "Right", "Argument", "Mean", "Af0", "Af1", "week" };
+	double v[13] = { 0 };
+	char line[200];
+	int used = 0, week;
+
+	time2gpst(now, &week);
+	while (fgets(line, sizeof(line), f)) {
+		const char *c = strchr(line, ':');
+
+		for (int i = 0; c && i < 13; i++)
+			if (!strncmp(line, name[i], strlen(name[i])))
+				v[i] = atof(c + 1);
+		if (c && !strncmp(line, "week", 4)) {
+			int sat = satno(SYS_GPS, (int)v[0]), w = (int)v[12] + (week - (int)v[12] + 512) / 1024 * 1024;
+			eph_t e = { 0 }, *o;
+
+			if (!sat || v[1] || v[6] < 5000 || v[2] > 0.1)
+				continue;
+			o = &n->nav.eph[sat - 1];
+			e.sat = sat;
+			e.week = w;
+			e.toes = v[3];
+			e.toe = e.toc = e.ttr = gpst2time(w, v[3]);
+			e.e = v[2];
+			e.i0 = v[4];
+			e.OMGd = v[5];
+			e.A = v[6] * v[6];
+			e.OMG0 = v[7];
+			e.omg = v[8];
+			e.M0 = v[9];
+			e.f0 = v[10];
+			e.f1 = v[11];
+			e.iode = -2;
+			if (fabs(timediff(e.toe, now)) > 60 * 86400 || (o->sat && !(n->sigma[sat - 1] >= 1000) && fabs(timediff(o->toe, now)) < 10 * 86400))
+				continue;
+			*o = e;
+			memset(&n->base[sat - 1], 0, sizeof(eph_t));
+			n->sigma[sat - 1] = 3000;
+			used++;
+		}
+	}
+	return used;
+}
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 {
 	nav_t *all = calloc(1, sizeof(*all));
@@ -366,6 +418,20 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 
 	if (!all)
 		return 0;
+	{
+		FILE *f = fopen(path, "r");
+		char head[4] = "";
+
+		if (f && fread(head, 1, 4, f) == 4 && !memcmp(head, "****", 4)) {
+			rewind(f);
+			used = almanac_load(n, f, now);
+			fclose(f);
+			free(all);
+			return used;
+		}
+		if (f)
+			fclose(f);
+	}
 	readrnx(path, 1, "", NULL, all, NULL);
 	for (int i = 0; i < all->n; i++) {
 		int sys = satsys(all->eph[i].sat, NULL);

@@ -69,6 +69,16 @@ u32 size, u8 satellite, u8 subframe or string, u16 one bit per valid word, u32, 
 | 139-175 | BeiDou + 138 |
 | 193, 194 | QZSS |
 
+### Only with the open firmware ([open-exynos-gnss-firmware](https://github.com/ElDavoo/open-exynos-gnss-firmware))
+
+| Message | Direction | Content |
+|---|---|---|
+| `0x4f` | to the host | the core has lost its clock, please start it again |
+| `0x50` | both | the end: the firmware turns its radio off, answers with the same message and sleeps. The host waits for it for up to 1.3 s |
+| `0x54` | to the core, with each search list | u32 size 12, u32 uncertainty of our position in m, u8 1 if there is a position. The size of the search windows follows from it |
+
+It reports its version as `open-exynos-gnss firmware ...`, and uses the numbers 176 to 201 for BeiDou C38 to C63.
+
 ## Host to core
 
 | Message | Content |

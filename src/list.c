@@ -39,7 +39,7 @@ bool kg_look(const struct kg_engine *e, int sat, gtime_t t, const double *p, str
 	} else {
 		const eph_t *g = &e->nav.nav.eph[sat - 1];
 
-		if (!sys || !g->sat || g->svh || fabs(timediff(g->toe, t)) > 24 * 3600)
+		if (!sys || !g->sat || g->svh || fabs(timediff(g->toe, t)) > (e->nav.sigma[sat - 1] >= 1000 ? 60 : 1) * 86400)
 			return false;
 		eph2pos(timeadd(t, -0.075), g, rs, dts, &var);
 		eph2pos(timeadd(t, -0.074), g, later, dts + 1, &var);
