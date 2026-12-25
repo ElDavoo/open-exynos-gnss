@@ -75,6 +75,7 @@ On the device: `gps.default.so` goes to `/vendor/lib64/hw/`, the firmware to `/v
 
 - [open-exynos-gnss-firmware](https://github.com/ElDavoo/open-exynos-gnss-firmware): open firmware for the core itself
 - [open-exynos-mfc](https://github.com/ElDavoo/open-exynos-mfc): open firmware for the video codec of the same chip
+- [open-qca9377-firmware](https://github.com/ElDavoo/open-qca9377-firmware): open firmware for the Wi-Fi chip of the same tablet (Qualcomm QCA9377, ath10k)
 - [exynos-modem](https://github.com/Trijal08/exynos-modem) has an open service for the newer KEPLER core in the Pixel 9, which calculates the position by itself
 - [shannond](https://github.com/a3y17lte-mainline/hardware_samsung_shannond): open radio service for the modem of the same chip
 
