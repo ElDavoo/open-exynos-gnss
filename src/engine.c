@@ -274,7 +274,8 @@ solve_again:
 	}
 	e->guess_unc = 2 * sqrt(P[0] + P[8] + P[16]) + 500;
 	memcpy(e->guess, x, sizeof(e->guess));
-	if (P[0] + P[8] + P[16] > SQ(200))
+	/* five satellites that agree show that nothing is badly wrong; the filter does the rest */
+	if (P[0] + P[8] + P[16] > SQ(n - __builtin_popcount(skip) >= 5 ? 600 : 200))
 		return false;
 	/* BeiDou satellites beside their signal: compare with the others, if those agree */
 	if (!again) {

@@ -170,6 +170,14 @@ void kg_session_list(struct kg_session *s)
 		for (int i = 0; i < MAXSAT; i++)
 			if (s->eng.nav.sigma[i] > worst)
 				worst = s->eng.nav.sigma[i];
+		if (s->clock && kg_time(&s->eng, clock_now(s)).time)
+			for (int i = 0; i < MAXSAT; i++) {      /* not calculated yet: 1.2 km after a day, 6 km after three */
+				const eph_t *o = &s->eng.nav.nav.eph[i];
+				double days = o->sat ? fabs(timediff(o->toe, kg_time(&s->eng, clock_now(s)))) / 86400 : 0;
+
+				if (days > 0.2 && days < 14 && 1200 * pow(days, 1.5) > worst && !s->eng.nav.sigma[i])
+					worst = 1200 * pow(days, 1.5);
+			}
 		m = fmin(hypot(m, worst), 2e7);
 		uint8_t w[12] = { 12, 0, 0, 0, m, m >> 8, m >> 16, m >> 24, s->eng.run };
 
@@ -323,7 +331,7 @@ bool kg_session_step(struct kg_session *s, int timeout_ms, int wake)
 		}
 	}
 	t = kg_boottime();
-	if (t - s->predicted > 0.25) {          /* old orbits, one after the other: some 0.1 s each */
+	if (t - s->predicted > 0.01) {          /* old orbits, one after the other: some 0.1 s each */
 		double unc;
 		const double *pos = kg_where(&s->eng, &unc);
 		int sat = kg_predict_step(&s->eng.nav, s->clock ? kg_time(&s->eng, clock_now(s)) : (gtime_t){ 0 }, pos);
