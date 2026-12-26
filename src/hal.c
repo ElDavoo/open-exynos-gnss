@@ -17,6 +17,8 @@
 #include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
+#include "raw.h"
+#undef GNSS_NAVIGATION_MESSAGE_TYPE_GPS_L1CA    /* gps.h replaces the right name by one that does not exist */
 #include "session.h"
 #include "supl.h"
 
@@ -32,6 +34,8 @@ static struct {
 	pthread_mutex_t lock;
 	const GpsCallbacks *cb;
 	const GpsXtraCallbacks *xtra;
+	gnss_measurement_callback raw;  /* an app wants the raw measurements */
+	gnss_navigation_message_callback page;  /* ... and the messages of the satellites */
 	bool assisted;
 	int wake;
 	bool alive, wanted, download, asked;
@@ -128,6 +132,66 @@ static void nmea(const char *body, int64_t utc)
 	if (g.cb->nmea_cb)
 		g.cb->nmea_cb(utc, b, n);
 }
+static void constellation(int num, int sat, uint8_t *system, int16_t *svid)
+{
+	int prn = 0, sys = sat ? satsys(sat, &prn) : 0;
+
+	if (num <= 32) { *system = GNSS_CONSTELLATION_GPS; *svid = num; }
+	else if (kg_is_glo(num)) { *system = GNSS_CONSTELLATION_GLONASS; *svid = sys == SYS_GLO ? prn : num - 77 + 100; }
+	else if (kg_is_qzs(num)) { *system = GNSS_CONSTELLATION_QZSS; *svid = num - 18; }
+	else if (kg_is_bds(num)) { *system = GNSS_CONSTELLATION_BEIDOU; *svid = num - 138; }
+	else { *system = GNSS_CONSTELLATION_SBAS; *svid = num; }
+}
+/* a subframe or string of a navigation message, for apps */
+static void page(void *arg, const struct kg_page *p)
+{
+	gnss_navigation_message_callback report = g.page;
+	GnssNavigationMessage m = { .size = sizeof(m), .status = NAV_MESSAGE_STATUS_PARITY_PASSED, .message_id = p->frame, .submessage_id = p->sub,
+				    .data_length = p->len, .data = (uint8_t *)p->data };
+	uint8_t system;
+
+	(void)arg;
+	if (!report)
+		return;
+	constellation(p->num, kg_sat(&s.eng.nav, p->num), &system, &m.svid);
+	m.type = system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
+		 GNSS_NAVIGATION_MESSAGE_TYPE_GPS_L1CA;         /* QZSS: the type has no name in this old interface, the number of the satellite tells it */
+	report(&m);
+}
+static void report_raw(const struct kg_engine *e, gnss_measurement_callback report)
+{
+	static GnssData d;              /* 10 KB, only this thread */
+	static uint32_t breaks;
+	static uint64_t before;
+	struct kg_raw r[KG_MAXMEAS];
+	struct kg_raw_clock c;
+	int n = kg_raw(e, &c, r, KG_MAXMEAS < GNSS_MAX_MEASUREMENT ? KG_MAXMEAS : GNSS_MAX_MEASUREMENT);
+
+	if (e->clock < before)          /* the core has started again */
+		breaks++;
+	before = e->clock;
+	memset(&d, 0, sizeof(d));
+	d.size = sizeof(d);
+	d.measurement_count = n;
+	d.clock = (GnssClock){ .size = sizeof(GnssClock), .time_ns = c.ns, .hw_clock_discontinuity_count = breaks };
+	if (c.full) {
+		d.clock.flags = GNSS_CLOCK_HAS_FULL_BIAS | GNSS_CLOCK_HAS_BIAS | GNSS_CLOCK_HAS_BIAS_UNCERTAINTY | GNSS_CLOCK_HAS_DRIFT |
+				GNSS_CLOCK_HAS_DRIFT_UNCERTAINTY | GNSS_CLOCK_HAS_LEAP_SECOND;
+		d.clock.full_bias_ns = c.full_bias; d.clock.bias_ns = c.bias; d.clock.bias_uncertainty_ns = c.bias_unc;
+		d.clock.drift_nsps = c.drift; d.clock.drift_uncertainty_nsps = c.drift_unc; d.clock.leap_second = c.leap;
+	}
+	for (int i = 0; i < n; i++) {
+		GnssMeasurement *o = &d.measurements[i];
+
+		*o = (GnssMeasurement){ .size = sizeof(*o), .flags = GNSS_MEASUREMENT_HAS_CARRIER_FREQUENCY, .time_offset_ns = r[i].offset, .state = r[i].state,
+			.received_sv_time_in_ns = r[i].sent, .received_sv_time_uncertainty_in_ns = (int64_t)ceil(r[i].sent_unc), .c_n0_dbhz = r[i].cn0,
+			.pseudorange_rate_mps = r[i].rate, .pseudorange_rate_uncertainty_mps = r[i].rate_unc, .carrier_frequency_hz = r[i].freq };
+		for (int k = 0; k < e->nmeas; k++)
+			if (e->meas[k].num == r[i].num)
+				constellation(e->meas[k].num, e->meas[k].sat, &o->constellation, &o->svid);
+	}
+	report(&d);
+}
 static void epoch(void *a, struct kg_session *k)
 {
 	const struct kg_fix *f = &k->eng.fix;
@@ -141,16 +205,11 @@ static void epoch(void *a, struct kg_session *k)
 	for (int i = 0; i < k->eng.nmeas && sv.num_svs < GNSS_MAX_SVS; i++) {
 		const struct kg_meas *m = &k->eng.meas[i];
 		GnssSvInfo *o = &sv.gnss_sv_list[sv.num_svs++];
-		int prn = 0, sys = m->sat ? satsys(m->sat, &prn) : 0;
 		struct kg_view v;
 
 		o->size = sizeof(*o);
 		o->c_n0_dbhz = m->cn0;
-		if (m->num <= 32) { o->constellation = GNSS_CONSTELLATION_GPS; o->svid = m->num; }
-		else if (m->num >= 70 && m->num <= 83) { o->constellation = GNSS_CONSTELLATION_GLONASS; o->svid = sys == SYS_GLO ? prn : m->num - 77 + 100; }
-		else if (m->num >= 193) { o->constellation = GNSS_CONSTELLATION_QZSS; o->svid = m->num; }
-		else if (m->num >= 139) { o->constellation = GNSS_CONSTELLATION_BEIDOU; o->svid = m->num - 138; }
-		else { o->constellation = GNSS_CONSTELLATION_SBAS; o->svid = m->num; }
+		constellation(m->num, m->sat, &o->constellation, &o->svid);
 		if (m->sat && near.time && kg_orbit(&k->eng.nav, m->sat, near)) {
 			o->flags |= GNSS_SV_FLAGS_HAS_EPHEMERIS_DATA;
 			if (p && unc < 1e6 && kg_look(&k->eng, m->sat, near, p, &v)) {
@@ -163,6 +222,9 @@ static void epoch(void *a, struct kg_session *k)
 	}
 	if (g.cb->gnss_sv_status_cb)
 		g.cb->gnss_sv_status_cb(&sv);
+	gnss_measurement_callback raw = g.raw;
+	if (raw && k->eng.nmeas)
+		report_raw(&k->eng, raw);
 
 	if (f->valid && (t - reported) * 1000 > g.interval - 500) {
 		gtime_t u = gpst2utc(f->time);
@@ -320,6 +382,7 @@ static void run(void *arg)
 	s.log = log_line;
 	s.now = now;
 	s.epoch = epoch;
+	s.page = page;
 	for (size_t i = 0; !s.fw && i < sizeof(firmware) / sizeof(*firmware); i++)
 		if (kg_session_firmware(&s, firmware[i]))
 			LOG("firmware %s, %zu bytes", firmware[i], s.fwlen);
@@ -332,7 +395,7 @@ static void run(void *arg)
 		while (read(g.wake, &n, 8) > 0)
 			;
 		take_changes();
-		wanted = g.wanted && s.fw;
+		wanted = (g.wanted || g.raw || g.page) && s.fw;
 		supl_step(wanted);
 		if (wanted && good_orbits() < 20 && g.xtra && g.xtra->download_request_cb && kg_boottime() - last_download > 300) {
 			last_download = kg_boottime();
@@ -392,7 +455,8 @@ static int hal_init(GpsCallbacks *cb)
 	g.wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	g.alive = true;
 	if (cb->set_capabilities_cb)
-		cb->set_capabilities_cb(GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_MSB | GPS_CAPABILITY_ON_DEMAND_TIME);
+		cb->set_capabilities_cb(GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_MSB | GPS_CAPABILITY_ON_DEMAND_TIME | GPS_CAPABILITY_MEASUREMENTS |
+				       GPS_CAPABILITY_NAV_MESSAGES);
 	if (cb->size >= sizeof(GpsCallbacks) && cb->set_system_info_cb)
 		cb->set_system_info_cb(&info);
 	g.thread = cb->create_thread_cb("kgnss", run, NULL);
@@ -458,9 +522,34 @@ static int xtra_data(char *data, int len)
 	return ok ? 0 : -1;
 }
 static const GpsXtraInterface xtra = { sizeof(xtra), xtra_init, xtra_data };
+static int raw_init(GpsMeasurementCallbacks *cb)
+{
+	if (!cb || cb->size < sizeof(*cb) || !cb->gnss_measurement_callback)
+		return GPS_MEASUREMENT_ERROR_GENERIC;
+	if (g.raw)
+		return GPS_MEASUREMENT_ERROR_ALREADY_INIT;
+	g.raw = cb->gnss_measurement_callback;
+	wake();
+	return GPS_MEASUREMENT_OPERATION_SUCCESS;
+}
+static void raw_close(void) { g.raw = NULL; wake(); }
+static const GpsMeasurementInterface raw = { sizeof(raw), raw_init, raw_close };
+static int page_init(GpsNavigationMessageCallbacks *cb)
+{
+	if (!cb || cb->size < sizeof(*cb) || !cb->gnss_navigation_message_callback)
+		return GPS_NAVIGATION_MESSAGE_ERROR_GENERIC;
+	if (g.page)
+		return GPS_NAVIGATION_MESSAGE_ERROR_ALREADY_INIT;
+	g.page = cb->gnss_navigation_message_callback;
+	wake();
+	return GPS_NAVIGATION_MESSAGE_OPERATION_SUCCESS;
+}
+static void page_close(void) { g.page = NULL; wake(); }
+static const GpsNavigationMessageInterface pages = { sizeof(pages), page_init, page_close };
 static const void *hal_extension(const char *name)
 {
-	return strcmp(name, GPS_XTRA_INTERFACE) ? NULL : &xtra;
+	return !strcmp(name, GPS_XTRA_INTERFACE) ? (const void *)&xtra : !strcmp(name, GPS_MEASUREMENT_INTERFACE) ? (const void *)&raw :
+	       !strcmp(name, GPS_NAVIGATION_MESSAGE_INTERFACE) ? &pages : NULL;
 }
 
 static const GpsInterface gps = {

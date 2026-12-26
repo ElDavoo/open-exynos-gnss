@@ -1,21 +1,45 @@
+diff --git a/configs/init/ueventd.gtaxlwifi.rc b/configs/init/ueventd.gtaxlwifi.rc
+index 3878099..2ec1d54 100644
+--- a/configs/init/ueventd.gtaxlwifi.rc
++++ b/configs/init/ueventd.gtaxlwifi.rc
+@@ -15,6 +15,8 @@ parallel_ueventd_main_loop enabled
+ 
+ # GPS power, written by gpsd through /data/vendor/gps/nstdby
+ /sys/devices/platform/gps/rfkill/rfkill*	state	0660	gps	system
++# SM-T585: GNSS core of the Exynos 7870
++/dev/gnss_ipc	0660	system	system
+ 
+ # Camera flash
+ /sys/devices/platform/soc@0/13870000.i2c/i2c-4/4-0049/sm5703-flash.*/leds/white:flash	brightness	0664	cameraserver	camera
 diff --git a/hal/gnss/Gnss.cpp b/hal/gnss/Gnss.cpp
-index bd14f70..ec10a9d 100644
+index bd14f70..d6434da 100644
 --- a/hal/gnss/Gnss.cpp
 +++ b/hal/gnss/Gnss.cpp
-@@ -31,6 +31,12 @@ constexpr int64_t k1024WeeksMs = 1024LL * 7 * 24 * 60 * 60 * 1000;
+@@ -27,10 +27,22 @@ constexpr int64_t kGpsWeekRolloverMs = 1554595182000LL;
+ constexpr int64_t k1024WeeksMs = 1024LL * 7 * 24 * 60 * 60 * 1000;
+ 
+ // gps.h and IGnssCallback capability bits match. Declare only what is
+-// served: no AGNSS (SuplEnable="false"), geofence, measurements or nav messages.
++// served: no AGNSS (SuplEnable="false") or geofence.
  constexpr uint32_t kCapabilitiesMask =
          GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_SINGLE_SHOT | GPS_CAPABILITY_ON_DEMAND_TIME;
  
-+// open-exynos-gnss fetches the assistance data by itself. With MSB declared, the
-+// framework tells it in setPositionMode() whether assisted GPS is switched on.
-+constexpr uint32_t kOpenLibraryCapabilities = GPS_CAPABILITY_MSB;
++// With MSB declared, the framework says in setPositionMode() whether assisted GPS
++// is switched on. open-exynos-gnss only asks for assistance data if it is.
++// It also has raw measurements and navigation messages.
++constexpr uint32_t kOpenLibraryCapabilities =
++        GPS_CAPABILITY_MSB | GPS_CAPABILITY_MEASUREMENTS | GPS_CAPABILITY_NAV_MESSAGES;
 +
 +bool sOpenLibrary = false;
++
++const char* chipName() {
++    return sOpenLibrary ? "Samsung K140" : "Broadcom BCM4752";
++}
 +
  ndk::ScopedAStatus unsupported() {
      return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
  }
-@@ -126,7 +132,9 @@ int32_t Gnss::sYearOfHw = 0;
+@@ -126,7 +138,9 @@ int32_t Gnss::sYearOfHw = 0;
  bool Gnss::sSvStatusEnabled = false;
  bool Gnss::sNmeaEnabled = false;
  
@@ -26,17 +50,56 @@ index bd14f70..ec10a9d 100644
  
  std::shared_ptr<IGnssCallback> Gnss::callback() {
      std::lock_guard<std::mutex> lock(sMutex);
-@@ -142,7 +150,8 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
+@@ -142,7 +156,7 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
      }
      cb->gnssSetCapabilitiesCb(capabilities);
      if (year != 0) {
 -        cb->gnssSetSystemInfoCb({.yearOfHw = year, .name = "Broadcom BCM4752"});
-+        cb->gnssSetSystemInfoCb({
-+                .yearOfHw = year, .name = sOpenLibrary ? "Samsung K140" : "Broadcom BCM4752"});
++        cb->gnssSetSystemInfoCb({.yearOfHw = year, .name = chipName()});
      }
  }
  
-@@ -435,15 +444,16 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
+@@ -283,8 +297,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssConfiguration(std::shared_ptr<IGnssConf
+     return unsupported();
+ }
+ ndk::ScopedAStatus Gnss::getExtensionGnssMeasurement(
+-        std::shared_ptr<IGnssMeasurementInterface>*) {
+-    return unsupported();
++        std::shared_ptr<IGnssMeasurementInterface>* _aidl_return) {
++    if (!sOpenLibrary) return unsupported();
++    std::lock_guard<std::mutex> lock(mInitMutex);
++    if (mMeasurements == nullptr) {
++        auto legacy = static_cast<const GpsMeasurementInterface*>(
++                mGps->get_extension(GPS_MEASUREMENT_INTERFACE));
++        if (legacy == nullptr) return unsupported();
++        mMeasurements = ndk::SharedRefBase::make<GnssMeasurements>(legacy);
++    }
++    *_aidl_return = mMeasurements;
++    return ndk::ScopedAStatus::ok();
+ }
+ ndk::ScopedAStatus Gnss::getExtensionGnssPowerIndication(
+         std::shared_ptr<IGnssPowerIndication>*) {
+@@ -297,8 +320,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>
+     return unsupported();
+ }
+ ndk::ScopedAStatus Gnss::getExtensionGnssNavigationMessage(
+-        std::shared_ptr<IGnssNavigationMessageInterface>*) {
+-    return unsupported();
++        std::shared_ptr<IGnssNavigationMessageInterface>* _aidl_return) {
++    if (!sOpenLibrary) return unsupported();
++    std::lock_guard<std::mutex> lock(mInitMutex);
++    if (mNavigationMessages == nullptr) {
++        auto legacy = static_cast<const GpsNavigationMessageInterface*>(
++                mGps->get_extension(GPS_NAVIGATION_MESSAGE_INTERFACE));
++        if (legacy == nullptr) return unsupported();
++        mNavigationMessages = ndk::SharedRefBase::make<GnssNavigationMessages>(legacy);
++    }
++    *_aidl_return = mNavigationMessages;
++    return ndk::ScopedAStatus::ok();
+ }
+ ndk::ScopedAStatus Gnss::getExtensionAGnss(std::shared_ptr<IAGnss>*) {
+     return unsupported();
+@@ -435,15 +467,16 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
  }
  
  void Gnss::setCapabilitiesCb(uint32_t capabilities) {
@@ -56,21 +119,266 @@ index bd14f70..ec10a9d 100644
  }
  
  void Gnss::acquireWakelockCb() {
-@@ -550,7 +560,8 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
+@@ -550,8 +583,185 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
          cb = sCallback;
      }
      if (cb != nullptr) {
 -        cb->gnssSetSystemInfoCb({.yearOfHw = info->year_of_hw, .name = "Broadcom BCM4752"});
-+        cb->gnssSetSystemInfoCb({
-+                .yearOfHw = info->year_of_hw, .name = sOpenLibrary ? "Samsung K140" : "Broadcom BCM4752"});
++        cb->gnssSetSystemInfoCb({.yearOfHw = info->year_of_hw, .name = chipName()});
++    }
++}
++
++// ----------------------------------------------------------------------------
++// Navigation messages
++
++GpsNavigationMessageCallbacks GnssNavigationMessages::sCallbacks = {
++        .size = sizeof(GpsNavigationMessageCallbacks),
++        .gnss_navigation_message_callback = GnssNavigationMessages::messageCb,
++};
++
++std::mutex GnssNavigationMessages::sMutex;
++std::shared_ptr<IGnssNavigationMessageCallback> GnssNavigationMessages::sCallback;
++
++GnssNavigationMessages::GnssNavigationMessages(const GpsNavigationMessageInterface* legacy)
++    : mLegacy(legacy) {}
++
++ndk::ScopedAStatus GnssNavigationMessages::setCallback(
++        const std::shared_ptr<IGnssNavigationMessageCallback>& callback) {
++    if (callback == nullptr) {
++        return ndk::ScopedAStatus::fromServiceSpecificError(IGnss::ERROR_INVALID_ARGUMENT);
++    }
++    std::lock_guard<std::mutex> lock(mLegacyMutex);
++    {
++        std::lock_guard<std::mutex> cbLock(sMutex);
++        sCallback = callback;
++    }
++    if (!mActive) {
++        int ret = mLegacy->init(&sCallbacks);
++        if (ret != GPS_NAVIGATION_MESSAGE_SUCCESS) {
++            LOG(ERROR) << "gps_navigation_message init failed: " << ret;
++            return ndk::ScopedAStatus::fromServiceSpecificError(IGnss::ERROR_GENERIC);
++        }
++        mActive = true;
++    }
++    return ndk::ScopedAStatus::ok();
++}
++
++ndk::ScopedAStatus GnssNavigationMessages::close() {
++    std::lock_guard<std::mutex> lock(mLegacyMutex);
++    if (mActive) mLegacy->close();
++    mActive = false;
++    std::lock_guard<std::mutex> cbLock(sMutex);
++    sCallback = nullptr;
++    return ndk::ScopedAStatus::ok();
++}
++
++void GnssNavigationMessages::messageCb(::GnssNavigationMessage* message) {
++    using Message = IGnssNavigationMessageCallback::GnssNavigationMessage;
++
++    std::shared_ptr<IGnssNavigationMessageCallback> cb;
++    {
++        std::lock_guard<std::mutex> lock(sMutex);
++        cb = sCallback;
++    }
++    if (cb == nullptr) return;
++    Message out;
++    out.svid = message->svid;
++    // QZSS has no type of its own in the legacy interface, only numbers of its own
++    out.type = static_cast<Message::GnssNavigationMessageType>(message->type);
++    if (out.type == Message::GnssNavigationMessageType::GPS_L1CA && message->svid >= 193) {
++        out.type = Message::GnssNavigationMessageType::QZS_L1CA;
++    }
++    out.status = message->status;
++    out.messageId = message->message_id;
++    out.submessageId = message->submessage_id;
++    out.data.assign(message->data, message->data + message->data_length);
++    cb->gnssNavigationMessageCb(out);
++}
++
++// ----------------------------------------------------------------------------
++// Raw measurements
++
++GpsMeasurementCallbacks GnssMeasurements::sCallbacks = {
++        .size = sizeof(GpsMeasurementCallbacks),
++        .gnss_measurement_callback = GnssMeasurements::measurementCb,
++};
++
++std::mutex GnssMeasurements::sMutex;
++std::shared_ptr<IGnssMeasurementCallback> GnssMeasurements::sCallback;
++int64_t GnssMeasurements::sIntervalNs = 0;
++int64_t GnssMeasurements::sLastNs = 0;
++
++GnssMeasurements::GnssMeasurements(const GpsMeasurementInterface* legacy) : mLegacy(legacy) {}
++
++ndk::ScopedAStatus GnssMeasurements::setCallback(
++        const std::shared_ptr<IGnssMeasurementCallback>& callback, bool enableFullTracking,
++        bool enableCorrVecOutputs) {
++    return setCallbackWithOptions(callback, {.enableFullTracking = enableFullTracking,
++                                             .enableCorrVecOutputs = enableCorrVecOutputs,
++                                             .intervalMs = 1000});
++}
++
++ndk::ScopedAStatus GnssMeasurements::setCallbackWithOptions(
++        const std::shared_ptr<IGnssMeasurementCallback>& callback, const Options& options) {
++    if (callback == nullptr) {
++        return ndk::ScopedAStatus::fromServiceSpecificError(IGnss::ERROR_INVALID_ARGUMENT);
++    }
++    std::lock_guard<std::mutex> lock(mLegacyMutex);
++    {
++        // A new callback replaces the previous one, also without close()
++        std::lock_guard<std::mutex> cbLock(sMutex);
++        sCallback = callback;
++        sIntervalNs = options.intervalMs * 1000000LL;
++        sLastNs = 0;
++    }
++    if (!mActive) {
++        int ret = mLegacy->init(&sCallbacks);
++        if (ret != GPS_MEASUREMENT_OPERATION_SUCCESS) {
++            LOG(ERROR) << "gps_measurement init failed: " << ret;
++            return ndk::ScopedAStatus::fromServiceSpecificError(IGnss::ERROR_GENERIC);
++        }
++        mActive = true;
++    }
++    return ndk::ScopedAStatus::ok();
++}
++
++ndk::ScopedAStatus GnssMeasurements::close() {
++    std::lock_guard<std::mutex> lock(mLegacyMutex);
++    if (mActive) mLegacy->close();
++    mActive = false;
++    std::lock_guard<std::mutex> cbLock(sMutex);
++    sCallback = nullptr;
++    return ndk::ScopedAStatus::ok();
++}
++
++void GnssMeasurements::measurementCb(::GnssData* data) {
++    // The library reports once per second; half a second of tolerance
++    constexpr int64_t kToleranceNs = 500000000;
++
++    const int64_t now = ::android::elapsedRealtimeNano();
++    std::shared_ptr<IGnssMeasurementCallback> cb;
++    {
++        std::lock_guard<std::mutex> lock(sMutex);
++        if (sLastNs != 0 && now - sLastNs < sIntervalNs - kToleranceNs) return;
++        sLastNs = now;
++        cb = sCallback;
++    }
++    if (cb == nullptr || data == nullptr) return;
++
++    // The flags and states of gps.h and AIDL match
++    const auto& clock = data->clock;
++    GnssData out;
++    out.clock.gnssClockFlags = clock.flags;
++    out.clock.leapSecond = clock.leap_second;
++    out.clock.timeNs = clock.time_ns;
++    out.clock.fullBiasNs = clock.full_bias_ns;
++    out.clock.biasNs = clock.bias_ns;
++    out.clock.biasUncertaintyNs = clock.bias_uncertainty_ns;
++    out.clock.driftNsps = clock.drift_nsps;
++    out.clock.driftUncertaintyNsps = clock.drift_uncertainty_nsps;
++    out.clock.hwClockDiscontinuityCount = clock.hw_clock_discontinuity_count;
++    out.elapsedRealtime = {.flags = ElapsedRealtime::HAS_TIMESTAMP_NS, .timestampNs = now};
++    out.isFullTracking = true;
++
++    for (size_t i = 0; i < data->measurement_count && i < GNSS_MAX_MEASUREMENT; i++) {
++        const auto& m = data->measurements[i];
++        GnssMeasurement o;
++        // Only what the library fills in; the carrier frequency has its own field now
++        o.svid = m.svid;
++        o.signalType.constellation = static_cast<GnssConstellationType>(m.constellation);
++        o.signalType.carrierFrequencyHz = m.carrier_frequency_hz;
++        o.signalType.codeType = m.constellation == GNSS_CONSTELLATION_BEIDOU
++                                        ? GnssSignalType::CODE_TYPE_I
++                                        : GnssSignalType::CODE_TYPE_C;
++        o.flags = m.flags & GNSS_MEASUREMENT_HAS_CARRIER_FREQUENCY;
++        o.timeOffsetNs = m.time_offset_ns;
++        o.state = static_cast<int32_t>(m.state);
++        o.receivedSvTimeInNs = m.received_sv_time_in_ns;
++        o.receivedSvTimeUncertaintyInNs = m.received_sv_time_uncertainty_in_ns;
++        o.antennaCN0DbHz = m.c_n0_dbhz;
++        o.basebandCN0DbHz = m.c_n0_dbhz;
++        o.pseudorangeRateMps = m.pseudorange_rate_mps;
++        o.pseudorangeRateUncertaintyMps = m.pseudorange_rate_uncertainty_mps;
++        o.accumulatedDeltaRangeState = GnssMeasurement::ADR_STATE_UNKNOWN;
++        out.measurements.push_back(std::move(o));
      }
++    cb->gnssMeasurementCb(out);
  }
  
+ }  // namespace aidl::android::hardware::gnss
 diff --git a/hal/gnss/Gnss.h b/hal/gnss/Gnss.h
-index e964e2f..7f55e23 100644
+index e964e2f..14124f8 100644
 --- a/hal/gnss/Gnss.h
 +++ b/hal/gnss/Gnss.h
-@@ -42,7 +42,8 @@ class GnssPsds : public BnGnssPsds {
+@@ -6,6 +6,8 @@
+ #pragma once
+ 
+ #include <aidl/android/hardware/gnss/BnGnss.h>
++#include <aidl/android/hardware/gnss/BnGnssMeasurementInterface.h>
++#include <aidl/android/hardware/gnss/BnGnssNavigationMessageInterface.h>
+ #include <aidl/android/hardware/gnss/BnGnssPsds.h>
+ #include <hardware/gps.h>
+ 
+@@ -34,6 +36,58 @@ class GnssPsds : public BnGnssPsds {
+     const GpsXtraInterface* mXtra;
+ };
+ 
++/*
++ * IGnssMeasurementInterface on top of the legacy gps_measurement extension.
++ * libgps does not have it, open-exynos-gnss does.
++ */
++class GnssMeasurements : public BnGnssMeasurementInterface {
++  public:
++    explicit GnssMeasurements(const GpsMeasurementInterface* legacy);
++
++    ndk::ScopedAStatus setCallback(const std::shared_ptr<IGnssMeasurementCallback>& callback,
++                                   bool enableFullTracking, bool enableCorrVecOutputs) override;
++    ndk::ScopedAStatus setCallbackWithOptions(
++            const std::shared_ptr<IGnssMeasurementCallback>& callback,
++            const Options& options) override;
++    ndk::ScopedAStatus close() override;
++
++  private:
++    static void measurementCb(::GnssData* data);
++
++    static GpsMeasurementCallbacks sCallbacks;
++    static std::mutex sMutex;
++    static std::shared_ptr<IGnssMeasurementCallback> sCallback;
++    static int64_t sIntervalNs;
++    static int64_t sLastNs;
++
++    const GpsMeasurementInterface* mLegacy;
++    std::mutex mLegacyMutex;
++    bool mActive = false;
++};
++
++/*
++ * IGnssNavigationMessageInterface on top of the legacy gps_navigation_message extension.
++ */
++class GnssNavigationMessages : public BnGnssNavigationMessageInterface {
++  public:
++    explicit GnssNavigationMessages(const GpsNavigationMessageInterface* legacy);
++
++    ndk::ScopedAStatus setCallback(
++            const std::shared_ptr<IGnssNavigationMessageCallback>& callback) override;
++    ndk::ScopedAStatus close() override;
++
++  private:
++    static void messageCb(::GnssNavigationMessage* message);
++
++    static GpsNavigationMessageCallbacks sCallbacks;
++    static std::mutex sMutex;
++    static std::shared_ptr<IGnssNavigationMessageCallback> sCallback;
++
++    const GpsNavigationMessageInterface* mLegacy;
++    std::mutex mLegacyMutex;
++    bool mActive = false;
++};
++
+ /*
+  * IGnss on top of Broadcom's legacy gps.default.so (hardware/gps.h).
+  *
+@@ -42,7 +96,8 @@ class GnssPsds : public BnGnssPsds {
   */
  class Gnss : public BnGnss {
    public:
@@ -80,22 +388,15 @@ index e964e2f..7f55e23 100644
  
      ndk::ScopedAStatus setCallback(const std::shared_ptr<IGnssCallback>& callback) override;
      ndk::ScopedAStatus close() override;
-diff --git a/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc b/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc
-index e95c3f8..6d04f79 100644
---- a/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc
-+++ b/hal/gnss/android.hardware.gnss-service.gtaxlwifi.rc
-@@ -2,8 +2,9 @@
- # SPDX-FileCopyrightText: 2026 The LineageOS Project
- # SPDX-License-Identifier: Apache-2.0
- #
--# The gps group gives access to the gpsd pipes in /data/vendor/gps
-+# The gps group gives access to the gpsd pipes in /data/vendor/gps, inet to the
-+# network for assisted GPS (only used by open-exynos-gnss)
- service vendor.gnss-gtaxlwifi /vendor/bin/hw/android.hardware.gnss-service.gtaxlwifi
-     class hal
-     user system
--    group system gps
-+    group system gps inet
+@@ -126,6 +181,8 @@ class Gnss : public BnGnss {
+ 
+     const GpsInterface* mGps;
+     std::shared_ptr<GnssPsds> mPsds;
++    std::shared_ptr<GnssMeasurements> mMeasurements;
++    std::shared_ptr<GnssNavigationMessages> mNavigationMessages;
+     bool mInitialized = false;
+     std::mutex mInitMutex;
+ };
 diff --git a/hal/gnss/service.cpp b/hal/gnss/service.cpp
 index 5d3cf12..cc8484c 100644
 --- a/hal/gnss/service.cpp
@@ -134,3 +435,33 @@ index 5d3cf12..cc8484c 100644
      const std::string instance = std::string(Gnss::descriptor) + "/default";
      binder_status_t status = AServiceManager_addService(gnss->asBinder().get(), instance.c_str());
      if (status != STATUS_OK) {
+diff --git a/sepolicy/vendor/file_contexts b/sepolicy/vendor/file_contexts
+index f676e1d..4dc9ca5 100644
+--- a/sepolicy/vendor/file_contexts
++++ b/sepolicy/vendor/file_contexts
+@@ -14,6 +14,8 @@
+ 
+ # GPS (BCM4752 on ttySAC0)
+ /dev/ttySAC0   u:object_r:gnss_device:s0
++# SM-T585: the K140 GNSS core of the Exynos 7870
++/dev/gnss_ipc   u:object_r:gnss_device:s0
+ /data/vendor/gps(/.*)?   u:object_r:gps_vendor_data_file:s0
+ /vendor/bin/hw/gpsd   u:object_r:gpsd_exec:s0
+ /vendor/bin/hw/android\.hardware\.gnss-service\.gtaxlwifi   u:object_r:hal_gnss_default_exec:s0
+diff --git a/sepolicy/vendor/gps_gtaxl.te b/sepolicy/vendor/gps_gtaxl.te
+index ad43b08..952baa3 100644
+--- a/sepolicy/vendor/gps_gtaxl.te
++++ b/sepolicy/vendor/gps_gtaxl.te
+@@ -44,6 +44,12 @@ dontaudit gpsd radio_prop:file { read open getattr map };
+ allow hal_gnss_default gps_vendor_data_file:dir rw_dir_perms;
+ allow hal_gnss_default gps_vendor_data_file:{ file fifo_file } create_file_perms;
+ 
++# open-exynos-gnss (SM-T585) runs inside the HAL instead of a gpsd: it loads the
++# firmware of the GNSS core and talks to it. No network access: HALs are not
++# allowed to have it, so assistance data over SUPL needs a service of its own.
++allow hal_gnss_default gnss_device:chr_file rw_file_perms;
++r_dir_file(hal_gnss_default, vendor_firmware_file)
++
+ # gtaxl_gps_rfkill
+ allow gtaxl_gps_rfkill vendor_shell_exec:file rx_file_perms;
+ allow gtaxl_gps_rfkill vendor_toolbox_exec:file rx_file_perms;

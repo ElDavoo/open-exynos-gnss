@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
-/* Runs a recording of the core's traffic through the engine. usage: replay CAPTURE [LAT LON ALT] [-T 'Y M D H M S'] [-z TIMEZONE] [-o orbits.rnx] [-v] [-d] */
+/* Runs a recording of the core's traffic through the engine. usage: replay CAPTURE [LAT LON ALT] [-T 'Y M D H M S'] [-z TIMEZONE] [-o orbits.rnx] [-v] [-d] [-a: the position that an app gets from the raw measurements] [-n: prints the navigation messages] [-f: a recording of the open firmware] */
 #include "session.h"
+#include "raw.h"
 #include <math.h>
 #define SQR(x) ((x) * (x))
 #include <stdio.h>
@@ -55,6 +56,49 @@ static void deviate(struct kg_engine *e, const double *ref, const double *rpos)
 		devn[o[i].sat]++;
 	}
 }
+/* -a: as an app does it, with nothing but the values for Android's GnssMeasurement (and the orbits) */
+static int app_position(const struct kg_engine *e, double *pos, double *drift)
+{
+	struct kg_raw r[KG_MAXMEAS];
+	struct kg_raw_clock c;
+	obsd_t o[KG_MAXMEAS];
+	prcopt_t opt = prcopt_default;
+	sol_t sol = { 0 };
+	char msg[128] = "";
+	int n = kg_raw(e, &c, r, KG_MAXMEAS), k = 0;
+	const int64_t day = 86400LL * 1000000000, week = 7 * day;
+
+	if (!c.full)
+		return 0;
+	for (int i = 0; i < n; i++) {
+		int64_t gps = c.ns - c.full_bias, period = week, at = gps, d;
+		bool glo = r[i].state & RAW_TOD_KNOWN;
+		int sat = kg_sat(&e->nav, r[i].num);
+
+		if (!sat || r[i].cn0 < 15)
+			continue;
+		if (glo) { period = day; at = gps - (int64_t)c.leap * 1000000000 + 3 * 3600LL * 1000000000; }
+		else if (kg_is_bds(r[i].num)) at = gps - 14LL * 1000000000;
+		d = (at - r[i].sent) % period;
+		if (d < 0)
+			d += period;
+		memset(&o[k], 0, sizeof(o[k]));
+		o[k].P[0] = (d + r[i].offset * (1 - c.drift * 1e-9) - c.bias) * 1e-9 * CLIGHT;
+		if (o[k].P[0] < 1.5e7 || o[k].P[0] > 5e7)
+			continue;
+		o[k].time = timeadd(timeadd(gpst2time(0, 0), (double)(gps / 1000000000)), (gps % 1000000000 + r[i].offset - c.bias) * 1e-9);
+		o[k].sat = sat; o[k].rcv = 1; o[k].SNR[0] = r[i].cn0;
+		o[k].code[0] = satsys(sat, NULL) == SYS_CMP ? CODE_L2I : CODE_L1C;
+		o[k].D[0] = -r[i].rate * r[i].freq / CLIGHT;
+		k++;
+	}
+	opt.navsys = SYS_GPS | SYS_GLO | SYS_CMP; opt.ionoopt = IONOOPT_BRDC; opt.tropopt = TROPOPT_SAAS; opt.elmin = 5 * D2R;
+	if (k < 5 || !pntpos(o, k, &e->nav.nav, &opt, &sol, NULL, NULL, msg))
+		return 0;
+	matcpy(pos, sol.rr, 3, 1);
+	*drift = c.drift;
+	return k;
+}
 static double slot_value(const struct kg_engine *e, int sat, int sigma)
 {
 	for (int k = 0; k < KG_SLOTS; k++)
@@ -74,13 +118,18 @@ int main(int argc, char **argv)
 	uint8_t h[16], buf[65536];
 	gtime_t start = epoch2time((double[]){ 2026, 12, 24, 17, 5, 0 });
 	static double pull[100000];
-	int nd = 0, in = 0, orbits = 0;
+	static double app[100000], away[100000];
+	int nd = 0, in = 0, orbits = 0, apps = 0, tried = 0;
+	bool as_app = false, pages = false, ours = false;
 
 	if (!f)
 		return 1;
 	for (int i = 2; i < argc; i++) {
 		verbose |= !strcmp(argv[i], "-v");
 		detail |= !strcmp(argv[i], "-d");
+		as_app |= !strcmp(argv[i], "-a");
+		pages |= !strcmp(argv[i], "-n");
+		ours |= !strcmp(argv[i], "-f");
 		if (!strcmp(argv[i], "-z") && i + 1 < argc)
 			zone = argv[i + 1];
 		if (!strcmp(argv[i], "-T") && i + 1 < argc)
@@ -94,6 +143,13 @@ int main(int argc, char **argv)
 		xyz2enu(rpos, E);
 	}
 	kg_engine_init(&e);
+	{                                       /* our firmware says its name at the start; or -f */
+		static char all[1 << 24];
+		size_t n = fread(all, 1, sizeof(all), f);
+
+		e.nav.ours = ours || memmem(all, n, "open-exynos-gnss", 16);
+		rewind(f);
+	}
 	kg_hint_zone(&e, zone);
 	if (fread(h, 1, 16, f) == 16 && h[2] == 7) {    /* a recording of kgnss -r: with its start conditions */
 		double d[6];
@@ -130,6 +186,16 @@ int main(int argc, char **argv)
 			continue;
 		kg_push(&ps, buf, n);
 		while (kg_next(&ps, &m)) {
+			if (m.mid == 0x51 && pages) {
+				struct kg_page p;
+
+				if (kg_page(&e.nav, m.data, m.len, &p)) {
+					printf("page %d %d %d ", p.num, p.sub, p.frame);
+					for (int k = 0; k < p.len; k++)
+						printf("%02x", p.data[k]);
+					puts("");
+				}
+			}
 			if (m.mid == 0x51) {
 				int sat = kg_nav_message(&e.nav, m.data, m.len, e.run ? kg_time(&e, e.clock) : e.g0);
 				char id[16];
@@ -157,6 +223,19 @@ int main(int argc, char **argv)
 					}
 				if (!ok)
 					continue;
+				if (as_app && have) {
+					double q[3], dr, u[3], d[3];
+
+					tried++;
+					if (app_position(&e, q, &dr)) {
+						for (int i = 0; i < 3; i++) d[i] = q[i] - ref[i];
+						matmul("NN", 3, 1, 3, E, d, u);
+						app[apps] = hypot(u[0], u[1]);
+						for (int i = 0; i < 3; i++) d[i] = q[i] - e.x[i];
+						matmul("NN", 3, 1, 3, E, d, u);
+						away[apps++] = hypot(u[0], u[1]);
+					}
+				}
 				if (first < 0)
 					first = t - t0;
 				in++;
@@ -183,6 +262,11 @@ int main(int argc, char **argv)
 		printf("; distance median %.1f m, 68 %% %.1f m, 95 %% %.1f m, worst %.1f m; height %.1f m", dist[nd / 2], dist[nd * 68 / 100], dist[nd * 95 / 100], dist[nd - 1], up[nd / 2]);
 	}
 	printf("\n");
+	if (apps) {
+		qsort(app, apps, sizeof(*app), cmp);
+		qsort(away, apps, sizeof(*away), cmp);
+		printf("as an app: %d of %d epochs solved, distance median %.1f m, 95 %% %.1f m; from the filter's position median %.1f m\n", apps, tried, app[apps / 2], app[apps * 95 / 100], away[apps / 2]);
+	}
 	for (int i = 1; have && i <= MAXSAT; i++) {
 		char id[16];
 

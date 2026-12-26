@@ -39,7 +39,8 @@ bool kg_look(const struct kg_engine *e, int sat, gtime_t t, const double *p, str
 	} else {
 		const eph_t *g = &e->nav.nav.eph[sat - 1];
 
-		if (!sys || !g->sat || g->svh || fabs(timediff(g->toe, t)) > (e->nav.sigma[sat - 1] >= 1000 ? 60 : 10) * 86400)
+		/* the last bit of QZSS is about another signal, L1 C/B, which most of them do not send */
+		if (!sys || !g->sat || (sys == SYS_QZS ? g->svh & ~1 : g->svh) || fabs(timediff(g->toe, t)) > (e->nav.sigma[sat - 1] >= 1000 ? 60 : 10) * 86400)
 			return false;
 		eph2pos(timeadd(t, -0.075), g, rs, dts, &var);
 		eph2pos(timeadd(t, -0.074), g, later, dts + 1, &var);
@@ -59,14 +60,14 @@ bool kg_look(const struct kg_engine *e, int sat, gtime_t t, const double *p, str
 	v->az = azel[0] < 0 ? azel[0] * R2D + 360 : azel[0] * R2D;
 	v->el = azel[1] * R2D;
 	v->delay = r / CLIGHT - dts[0] + 2.4 / (sin(fmax(azel[1], 0.05)) + 0.02) / CLIGHT;
-	v->freq = -rate * freq / CLIGHT + (sys == SYS_CMP ? KG_IF * (1 - freq / FREQL1) : sys == SYS_GLO ? 5.9 : 0);
+	v->freq = -rate * freq / CLIGHT + kg_offset(&e->nav, sys);
 	return v->num > 0;
 }
 
 size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *buf, size_t cap)
 {
 	static const uint8_t cold[] = { 3, 5, 22, 18, 31, 24, 30, 7, 19, 29, 27, 17, 1, 6, 2, 21, 16, 28, 12, 25, 9, 15, 23, 14, 32, 8, 11, 4, 26,
-					20, 13, 10, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 193 };
+					20, 13, 10, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 211 };
 	struct out o = { buf };
 	struct kg_view v[60];
 	bool tracked[60];
@@ -86,7 +87,7 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 	if (t.time)
 		tow = time2gpst(t, &week);
 	for (int sat = 1; p && t.time && sat <= MAXSAT && n < 45; sat++)
-		if ((satsys(sat, NULL) & (SYS_GPS | SYS_GLO | SYS_CMP)) && kg_look(e, sat, t, p, &v[n])) {
+		if ((satsys(sat, NULL) & (SYS_GPS | SYS_GLO | SYS_CMP | SYS_QZS)) && kg_look(e, sat, t, p, &v[n]) && kg_to_core(&e->nav, v[n].num)) {
 			n++;
 		}
 	aided = n >= 6;
@@ -118,6 +119,7 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 			else if (k <= 83) mask[1] |= 1u << (k - 70);
 			else if (k <= 143) mask[6] |= 1u << (k - 139);
 			else if (k <= 175) mask[7] |= 1u << (k - 144);
+			else if (kg_is_qzs(k)) mask[2] |= 1u << (k - 211);
 		}
 	} else {
 		mask[0] = 0xffffffff; mask[1] = 0x3fff; mask[2] = 0x47; mask[6] = 0x1f; mask[7] = 0xffffffff;
@@ -153,21 +155,21 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 
 	if (!aided)
 		for (size_t i = 0; i < sizeof(cold); i++) {
-			entry(&o, clock, cold[i], cold[i] >= 70 && cold[i] <= 73 ? 0 : 2, 1);
+			entry(&o, clock, kg_to_core(&e->nav, cold[i]), cold[i] >= 70 && cold[i] <= 73 ? 0 : 2, 1);
 			o.p += 36;
 		}
 	for (int i = 0; i < n; i++) {
 		/* time of the satellite at the receiver */
-		double s = tow - v[i].delay, period = v[i].num >= 70 && v[i].num <= 83 ? 86400 : 604800, ms;
+		double s = tow - v[i].delay, period = kg_is_glo(v[i].num) ? 86400 : 604800, ms;
 		bool exact = e->run && e->P[X_B][X_B] < 1e4;
 
-		if (v[i].num >= 70 && v[i].num <= 83)
+		if (kg_is_glo(v[i].num))
 			s += 10800 - timediff(t, gpst2utc(t));
-		else if (v[i].num >= 139)
+		else if (kg_is_bds(v[i].num))
 			s -= 14;
 		s = fmod(s + period, period);
 		ms = fmod(s * 1000, 20);
-		entry(&o, clock, v[i].num, exact ? 1 : 2, 3);
+		entry(&o, clock, kg_to_core(&e->nav, v[i].num), exact ? 1 : 2, 3);
 		put(&o, (uint32_t)floor(s * 50), 4);
 		put(&o, (uint32_t)((ms - floor(ms)) * 2097152), 4);
 		put(&o, exact ? 0 : fine ? 10 : 2510, 4);

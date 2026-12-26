@@ -27,7 +27,8 @@ bool kg_next(struct kg_parser *p, struct kg_msg *m);    /* the message stays val
 struct kg_words { uint32_t w[10]; uint16_t have, sure; };
 struct kg_nav {
 	nav_t nav;                      /* one orbit per satellite: eph[sat - 1], geph[slot - 1] */
-	struct kg_words gps[NSATGPS][5], bds[MAXPRNCMP][3];
+	struct kg_words gps[NSATGPS][5], qzs[NSATQZS][5], bds[MAXPRNCMP][3];
+	bool ours;                      /* the core runs the open firmware, which knows more satellites */
 	uint32_t glo[14][4][4];
 	double glo_t[14][4];
 	eph_t *base;                    /* what the satellites have sent; nav may hold orbits calculated from that */
@@ -38,6 +39,20 @@ struct kg_nav {
 	int glo_slot[14];               /* satellite of a frequency channel, 0 = unknown */
 	unsigned good, bad;
 };
+/*
+ * Numbers of satellites in here: GPS 1-32, GLONASS 70-83 (its channel + 77), SBAS 120-138, BeiDou 139-201, QZSS 211-220 (193-202 + 18). Those are the numbers of the
+ * open firmware. The vendor's knows BeiDou only up to 175, and QZSS as 193 and 194
+ */
+static inline bool kg_is_glo(int num) { return num >= 70 && num <= 83; }
+static inline bool kg_is_bds(int num) { return num >= 139 && num <= 201; }
+static inline bool kg_is_qzs(int num) { return num >= 211 && num <= 220; }
+static inline int kg_from_core(const struct kg_nav *n, int num) { return !n->ours && num >= 193 && num <= 202 ? num + 18 : num; }
+static inline int kg_to_core(const struct kg_nav *n, int num) { return n->ours || num <= 175 ? num : num == 211 || num == 212 ? num - 18 : 0; }      /* 0: it does not know it */
+/* What the core adds to the frequency of the other systems, Hz. Measured with the tablet at rest: GPS shows 0 then. BeiDou is received at another place of the spectrum */
+static inline double kg_offset(const struct kg_nav *n, int sys)
+{
+	return sys == SYS_CMP ? KG_IF * (1 - FREQ1_CMP / FREQL1) - (n->ours ? 0 : 5.9) : sys == SYS_GLO && n->ours ? 5.9 : 0;
+}
 void kg_nav_init(struct kg_nav *n);
 void kg_nav_free(struct kg_nav *n);
 /* one 0x51 message; now: about the current time. Returns the satellite (RTKLIB number) with a new orbit, or 0 */
@@ -50,6 +65,14 @@ void kg_orbit_new(struct kg_nav *n, int sat);
 /* calculates one orbit for now if there is one that has become too old: call it now and then. pos: only visible satellites. Returns the satellite or 0 */
 int kg_predict_step(struct kg_nav *n, gtime_t t, const double *pos);
 int kg_week(const uint8_t *d, size_t len, int after);
+/* the same message as Android wants it, bit by bit as it was sent. False if a word is missing or wrong */
+struct kg_page {
+	int num;                        /* the satellite as in kg_sat() */
+	int frame, sub;                 /* page (GPS and BeiDou: of the 4th and 5th subframe) or -1; subframe, GLONASS: string */
+	uint8_t data[40];               /* GPS, QZSS, BeiDou: ten words of 30 bits in the last bits of 4 bytes; GLONASS: 85 bits */
+	int len;
+};
+bool kg_page(const struct kg_nav *n, const uint8_t *d, size_t len, struct kg_page *p);
 int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now);
 int kg_sat(const struct kg_nav *n, int num);            /* number of the core -> RTKLIB, 0 = unknown */
 int kg_num(const struct kg_nav *n, int sat);            /* RTKLIB -> number of the core */

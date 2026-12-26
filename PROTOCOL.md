@@ -49,6 +49,15 @@ u16 full size (`0x15d0`), u16 0, then a structure whose trailing zeros are not s
 | 0x28 | s32 | the same in 1/1024 |
 | 0x42 | u16 x n | signal strength in 0.1 dB-Hz, newest first |
 
+The frequency (`0x18`) of the other systems has a constant error against GPS, measured with the device at rest in ten recordings:
+
+| | vendor's firmware | open firmware |
+|---|---|---|
+| BeiDou: the value is lower by | 875.0 - 5.9 Hz | 875.0 Hz |
+| GLONASS: lower by | 0 | 5.9 Hz |
+
+875 Hz is 96250 * (1 - 1561.098 / 1575.42). 5.9 Hz seems little, but it is 1.1 m/s: with a wrong value the position of a resting device drifts away.
+
 Pseudorange = c * (time of the measurement - satellite time). Compared with public orbits this is right within 10 to 15 m (one sigma, at a window).
 
 ### `0x51` navigation data
@@ -57,7 +66,9 @@ u32 size, u8 satellite, u8 subframe or string, u16 one bit per valid word, u32, 
 
 - GPS: 30 bits, with the last two bits of the word before in bits 31 and 30, as the parity needs them.
 - GLONASS: 85 bits in words of 25, 25, 25 and 10 bits; the last one is shifted left by 15.
-- BeiDou: 30 bits as transmitted.
+- BeiDou, the vendor's firmware: sorted, the 22 bits of information first, then 4 check bits of the first and 4 of the second code word. The first word is as transmitted. In about half of the messages all ten words are
+  inverted: then the first 11 bits are 0x0ed instead of 0x712. The check bits do not show this, because an inverted code word is a valid one, too.
+- BeiDou, the open firmware: 30 bits as transmitted, the two code words bit by bit in turns, and never inverted.
 
 ### Satellite numbers
 
@@ -77,7 +88,14 @@ u32 size, u8 satellite, u8 subframe or string, u16 one bit per valid word, u32, 
 | `0x50` | both | the end: the firmware turns its radio off, answers with the same message and sleeps. The host waits for it for up to 1.3 s |
 | `0x54` | to the core, with each search list | u32 size 12, u32 uncertainty of our position in m, u8 1 if there is a position. The size of the search windows follows from it |
 
-It reports its version as `open-exynos-gnss firmware ...`, and uses the numbers 176 to 201 for BeiDou C38 to C63.
+It reports its version as `open-exynos-gnss firmware ...`, and uses other numbers for some satellites, because those of the vendor's leave no room for all of BeiDou:
+
+| Number | Satellite |
+|---|---|
+| 176-201 | BeiDou C38 to C63 |
+| 211-220 | QZSS 193 to 202 (J01 to J10), since version 0.4 |
+
+The bits of the QZSS mask in the search list mean the same with both: bit 0 is QZSS 193.
 
 ## Host to core
 

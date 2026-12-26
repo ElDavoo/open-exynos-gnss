@@ -47,6 +47,75 @@ static void frames(void)
 
 static void put(uint8_t *p, uint64_t v, int n) { while (n--) { *p++ = v; v >>= 8; } }
 
+/* An orbit packed into subframes 1 to 3 as GPS and QZSS send them (IS-GPS-200, 20.3.3), read again by nav.c: does it give the same positions? */
+static void bits(uint8_t *b, int *at, int n, double v, double unit) { setbits(b, *at, n, (int32_t)(uint32_t)llround(v / unit)); *at += n; }
+static void ubits(uint8_t *b, int *at, int n, double v, double unit) { setbitu(b, *at, n, (uint32_t)llround(v / unit)); *at += n; }
+static void message(const char *rnx, int sat, int core, bool ours, gtime_t t)
+{
+	static struct kg_nav from, to;
+	static const uint32_t mask[6] = { 0xec7cd2, 0x763e69, 0xbb1f34, 0x5d8f9a, 0xaec7cd, 0x2dea27 };
+	const eph_t *e;
+	uint8_t f[3][30] = { { 0 } }, m[56];
+	double tow, rs[6], rt[6], dts[2], dtt[2], var, d[3];
+	int week, got = 0, at;
+	char id[16];
+
+	kg_nav_init(&from);
+	kg_nav_init(&to);
+	to.ours = ours;
+	kg_orbits_load(&from, rnx, t);
+	e = &from.nav.eph[sat - 1];
+	satno2id(sat, id);
+	CHECK(e->sat == sat, "no orbit of %s", id);
+	tow = time2gpst(t, &week);
+	for (int s = 0; s < 3; s++) {
+		at = 0; ubits(f[s], &at, 8, 0x8b, 1); at = 24; ubits(f[s], &at, 17, floor(tow / 6) + s, 1); at += 2; ubits(f[s], &at, 3, s + 1, 1);
+	}
+	at = 48; ubits(f[0], &at, 10, week % 1024, 1); at += 2; ubits(f[0], &at, 4, e->sva, 1); ubits(f[0], &at, 6, e->svh, 1); ubits(f[0], &at, 2, e->iodc >> 8, 1); at += 88;
+	bits(f[0], &at, 8, e->tgd[0], P2_31); ubits(f[0], &at, 8, e->iodc & 255, 1); ubits(f[0], &at, 16, time2gpst(e->toc, NULL), 16); bits(f[0], &at, 8, e->f2, P2_55);
+	bits(f[0], &at, 16, e->f1, P2_43); bits(f[0], &at, 22, e->f0, P2_31);
+	at = 48; ubits(f[1], &at, 8, e->iodc & 255, 1); bits(f[1], &at, 16, e->crs, P2_5); bits(f[1], &at, 16, e->deln, P2_43 * SC2RAD); bits(f[1], &at, 32, e->M0, P2_31 * SC2RAD);
+	bits(f[1], &at, 16, e->cuc, P2_29); ubits(f[1], &at, 32, e->e, P2_33); bits(f[1], &at, 16, e->cus, P2_29); ubits(f[1], &at, 32, sqrt(e->A), P2_19); ubits(f[1], &at, 16, e->toes, 16);
+	at = 48; bits(f[2], &at, 16, e->cic, P2_29); bits(f[2], &at, 32, e->OMG0, P2_31 * SC2RAD); bits(f[2], &at, 16, e->cis, P2_29); bits(f[2], &at, 32, e->i0, P2_31 * SC2RAD);
+	bits(f[2], &at, 16, e->crc, P2_5); bits(f[2], &at, 32, e->omg, P2_31 * SC2RAD); bits(f[2], &at, 24, e->OMGd, P2_43 * SC2RAD); ubits(f[2], &at, 8, e->iodc & 255, 1);
+	bits(f[2], &at, 14, e->idot, P2_43 * SC2RAD);
+	for (int s = 0; s < 3; s++) {
+		uint32_t last = 0;
+
+		memset(m, 0, sizeof(m));
+		m[4] = core; m[5] = s + 1; m[6] = 0xff; m[7] = 3;
+		for (int w = 0; w < 10; w++) {
+			uint32_t v = getbitu(f[s], 24 * w, 24), d29 = last >> 1 & 1, d30 = last & 1, par = 0;
+
+			for (int i = 0; i < 6; i++)
+				par = par << 1 | ((i == 0 || i == 2 || i == 5 ? d29 : d30) ^ (__builtin_popcount(v & mask[i]) & 1));
+			put(m + 16 + 4 * w, d29 << 31 | d30 << 30 | (d30 ? v ^ 0xffffff : v) << 6 | par, 4);
+			last = par;
+		}
+		if (!s && sat <= NSATGPS)
+			CHECK(kg_week(m, sizeof(m), 2400) == week, "week of %s", id);
+		{
+			struct kg_page page;
+
+			CHECK(kg_page(&to, m, sizeof(m), &page) && page.num == kg_from_core(&to, core) && page.len == 40 && page.sub == s + 1 && page.frame == -1, "page of %s", id);
+			for (int w = 0; w < 10; w++)
+				CHECK(getbitu(page.data, 32 * w, 32) == ((uint32_t)m[16 + 4 * w] | m[17 + 4 * w] << 8 | m[18 + 4 * w] << 16 | (uint32_t)(m[19 + 4 * w] & 0x3f) << 24), "word %d of %s", w, id);
+			m[20] ^= 4;
+			CHECK(!kg_page(&to, m, sizeof(m), &page), "a wrong word of %s passes", id);
+			m[20] ^= 4;
+		}
+		got = kg_nav_message(&to, m, sizeof(m), t);
+	}
+	CHECK(got == sat && !to.bad, "message of %s: %d, %u words bad", id, got, to.bad);
+	eph2pos(t, e, rs, dts, &var);
+	eph2pos(t, &to.nav.eph[sat - 1], rt, dtt, &var);
+	for (int i = 0; i < 3; i++)
+		d[i] = rs[i] - rt[i];
+	CHECK(norm(d, 3) < 0.5 && fabs(dts[0] - dtt[0]) < 1e-9, "orbit of %s is %.1f m wrong", id, norm(d, 3));
+	printf("message of %s as number %d: orbit %.2f m, clock %.2f ns\n", id, core, norm(d, 3), fabs(dts[0] - dtt[0]) * 1e9);
+	kg_nav_free(&from);
+	kg_nav_free(&to);
+}
 /* the measurement message that the core would send at a place and time */
 static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p, const double *vel, uint64_t clock, double ppm, double noise, int wrong, double assumed, uint8_t *b)
 {
@@ -62,7 +131,9 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 		double s, ms, r1, p2[3], f;
 		struct kg_view v2;
 
-		if (!(sys & (SYS_GPS | SYS_GLO | SYS_CMP)) || !kg_look(orbits, sat, t, p, &v) || v.el < 10)
+		if (!(sys & (SYS_GPS | SYS_GLO | SYS_CMP | SYS_QZS)) || !kg_look(orbits, sat, t, p, &v) || v.el < 10)
+			continue;
+		if (!kg_to_core(&orbits->nav, v.num))
 			continue;
 		for (int k = 0; k < 3; k++)
 			p2[k] = p[k] + vel[k];
@@ -80,7 +151,7 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 		{
 			double back = (s - ms / 1000) * KG_TICK * (1 + ppm * 1e-6), whole = floor(back) + 1, frac = whole - back;
 
-			r[0] = v.num;
+			r[0] = kg_to_core(&orbits->nav, v.num);
 			put(r + 2, assumed ? 0x25 : 0x2d, 2);
 			put(r + 4, clock - (uint64_t)whole, 4);
 			put(r + 8, (uint32_t)(frac * 128), 4);
@@ -95,15 +166,17 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 	return 16 + 116 * n;
 }
 
+static bool ours = true;                 /* which firmware is simulated */
 static void session(const char *name, const char *rnx, gtime_t t, double lat, double lon, double alt, double speed, double noise, int wrong, bool hint, double assumed)
 {
 	static struct kg_engine e, truth;
 	double p[3], v[3], E[9], pos[3] = { lat * D2R, lon * D2R, alt }, ve[3] = { speed, 0, 0 }, err = 0, worst = 0, early = 0;
 	uint8_t b[0x15d4], list[3200];
-	int first = -1, still = 0;
+	int first = -1, still = 0, qzs = 0;
 
 	kg_engine_init(&e);
 	kg_engine_init(&truth);
+	e.nav.ours = truth.nav.ours = ours;
 	CHECK(kg_orbits_load(&e.nav, rnx, t) > 60 && kg_orbits_load(&truth.nav, rnx, t) > 60, "orbits");
 	pos2ecef(pos, p);
 	xyz2enu(pos, E);
@@ -130,12 +203,15 @@ static void session(const char *name, const char *rnx, gtime_t t, double lat, do
 			if (i > 40)
 				worst = fmax(worst, err);
 			still += e.still;
+			for (int k = 0; k < e.nmeas; k++)
+				qzs += kg_is_qzs(e.meas[k].num) && e.meas[k].used;
 		}
 		for (int k = 0; k < 3; k++)
 			p[k] += v[k];
 	}
-	printf("%-28s first position after %d s, worst error after 40 s %.1f m, at the end %.1f m, speed %.2f m/s, clock %.3f ppm, accuracy %.1f m, still %d\n", name, first, worst, err,
-	       hypot(e.fix.ve, e.fix.vn), e.fix.drift * 1e6, e.fix.hacc, still);
+	printf("%-28s first position after %d s, worst error after 40 s %.1f m, at the end %.1f m, speed %.2f m/s, clock %.3f ppm, accuracy %.1f m, still %d, QZSS %.1f\n", name, first, worst, err,
+	       hypot(e.fix.ve, e.fix.vn), e.fix.drift * 1e6, e.fix.hacc, still, qzs / 120.0);
+	CHECK(!strstr(name, "Tokyo") || !ours || qzs > 120, "QZSS not used");
 	CHECK(first >= 0 && first < (assumed ? 16 : 5), "no quick first position");
 	CHECK(early < 60, "first positions %.0f m wrong", early);
 	CHECK(worst < 6 + 2 * noise, "position wrong");
@@ -161,6 +237,12 @@ int main(int argc, char **argv)
 	/* until a satellite is read, the core repeats the time of the host */
 	session("clock of the host 160 ms off", argv[1], t, 41.9, 12.5, 50, 0, 3, -1, true, 0.16);
 	session("clock of the host 1.3 s off", argv[1], t, 35.7, 139.7, 50, 0, 3, -1, true, -1.3);
+	session("Tokyo", argv[1], t, 35.7, 139.7, 50, 0, 3, -1, true, 0);
+	ours = false;
+	session("Tokyo, vendor's firmware", argv[1], t, 35.7, 139.7, 50, 0, 3, -1, true, 0);
+	message(argv[1], satno(SYS_GPS, 10), 10, true, t);
+	message(argv[1], satno(SYS_QZS, 199), 217, true, t);
+	message(argv[1], satno(SYS_QZS, 194), 194, false, t);
 	{                                       /* garbage must not crash the engine */
 		static struct kg_engine e;
 		uint8_t b[2300];
@@ -173,6 +255,7 @@ int main(int argc, char **argv)
 			kg_engine_epoch(&e, b, rand() % sizeof(b));
 			b[4] = rand() % 200;
 			kg_nav_message(&e.nav, b, rand() % 70, t);
+			kg_page(&e.nav, b, rand() % 70, &(struct kg_page){ 0 });
 		}
 		kg_engine_free(&e);
 	}

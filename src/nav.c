@@ -37,8 +37,10 @@ int kg_sat(const struct kg_nav *n, int num)
 		return satno(SYS_GPS, num);
 	if (num >= 70 && num <= 83)
 		return n->glo_slot[num - 70] ? satno(SYS_GLO, n->glo_slot[num - 70]) : 0;
-	if (num >= 139 && num < 193)
+	if (kg_is_bds(num))
 		return satno(SYS_CMP, num - 138);
+	if (kg_is_qzs(num))
+		return satno(SYS_QZS, num - 18);
 	return 0;
 }
 int kg_num(const struct kg_nav *n, int sat)
@@ -49,6 +51,8 @@ int kg_num(const struct kg_nav *n, int sat)
 		return prn;
 	if (sys == SYS_CMP)
 		return prn + 138;
+	if (sys == SYS_QZS)
+		return prn + 18;
 	if (sys == SYS_GLO && n->nav.geph[prn - 1].sat)
 		return n->nav.geph[prn - 1].frq + 77;
 	return 0;
@@ -122,17 +126,18 @@ static bool gps_word(uint32_t w, uint32_t *data)
 	*data = d;
 	return par == (w & 63);
 }
-static int gps_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, unsigned valid, gtime_t now)
+/* QZSS sends the same, except for the pages of the 4th and 5th subframe */
+static int gps_message(struct kg_nav *n, int sys, int prn, int sub, const uint32_t *w, unsigned valid, gtime_t now)
 {
-	struct kg_words *s = n->gps[prn - 1];
+	struct kg_words *s = sys == SYS_QZS ? n->qzs[prn - MINPRNQZS] : n->gps[prn - 1];
 	uint8_t buf[150] = { 0 };
 	double ion[8], utc[8];
 	uint32_t d[10] = { 0 };
 	unsigned ok = 0;
 	eph_t eph = { 0 };
-	int sat = satno(SYS_GPS, prn);
+	int sat = satno(sys, prn);
 
-	if (sub < 1 || sub > 5)
+	if (!sat || sub < 1 || sub > (sys == SYS_QZS ? 3 : 5))
 		return 0;
 	for (int i = 0; i < 10; i++)
 		if (valid >> i & 1 && w[i] != 0x01010101 && gps_word(w[i], &d[i]))
@@ -164,8 +169,8 @@ static int gps_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, un
 		if (!(s[0].sure & 2))
 			setbitu(buf, 24, 17, (uint32_t)(tow / 6));
 	}
-	if (!decode_frame(buf, SYS_GPS, &eph, NULL, NULL, NULL) || fabs(timediff(eph.toe, now)) > 4 * 3600 || eph.e > 0.1 ||
-	    fabs(sqrt(eph.A) - 5153.6) > 60 || (n->nav.eph[sat - 1].sat && n->nav.eph[sat - 1].iode == eph.iode &&
+	if (!decode_frame(buf, sys, &eph, NULL, NULL, NULL) || fabs(timediff(eph.toe, now)) > 4 * 3600 || eph.e > 0.1 ||
+	    fabs(sqrt(eph.A) - (sys == SYS_QZS ? 6493.4 : 5153.6)) > 60 || (n->nav.eph[sat - 1].sat && n->nav.eph[sat - 1].iode == eph.iode &&
 	    timediff(n->nav.eph[sat - 1].toe, eph.toe) == 0))
 		return 0;
 	eph.sat = sat;
@@ -201,6 +206,30 @@ static bool bds_word(int i, uint32_t w, uint32_t *data) /* data as RTKLIB wants 
 	}
 	*data = a >> 4 << 19 | b >> 4 << 8;
 	return bch(&a) && bch(&b);
+}
+/*
+ * Two forms: the open firmware gives the bits as the satellite sent them, in each word two code words of 15 bits in turns. The vendor's gives the 22 bits of
+ * information first, then the 8 check bits, and often everything inverted. What has more good words is right. Afterwards w is as it was sent
+ */
+static void bds_as_sent(uint32_t *w)
+{
+	uint32_t t[10], x;
+	int sent = 0, sorted = 0;
+
+	if ((~w[0] & 0x3fffffff) >> 19 == 0x712)
+		for (int i = 0; i < 10; i++)
+			w[i] = w[i] == 0x01010101 ? w[i] : ~w[i] & 0x3fffffff;
+	for (int i = 1; i < 10; i++) {
+		uint32_t a = (w[i] >> 19 & 0x7ff) << 4 | (w[i] >> 4 & 15), b = (w[i] >> 8 & 0x7ff) << 4 | (w[i] & 15);
+
+		t[i] = 0;
+		for (int k = 14; k >= 0; k--)
+			t[i] = t[i] << 2 | (a >> k & 1) << 1 | (b >> k & 1);
+		sent += bds_word(i, w[i] & 0x3fffffff, &x);
+		sorted += bds_word(i, t[i], &x);
+	}
+	for (int i = 1; i < 10 && sorted > sent; i++)
+		w[i] = w[i] == 0x01010101 ? w[i] : t[i];
 }
 static int bds_message(struct kg_nav *n, int prn, int sub, const uint32_t *w, unsigned valid, gtime_t now)
 {
@@ -295,7 +324,7 @@ int kg_week(const uint8_t *d, size_t len, int after)
 	if (len < 28)
 		return -1;
 	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));
-	if (b[4] >= 1 && b[4] <= 32 && b[5] == 1) {     /* subframe 1: the first 10 bits of the third word */
+	if (((b[4] >= 1 && b[4] <= 32) || kg_is_qzs(b[4])) && b[5] == 1) {      /* subframe 1: the first 10 bits of the third word */
 		w = get32(b + 24);
 		if (!(b[6] & 4) || w == 0x01010101 || !gps_word(w, &x))
 			return -1;
@@ -303,18 +332,59 @@ int kg_week(const uint8_t *d, size_t len, int after)
 		return after + (int)((x + 1024 - (uint32_t)after % 1024) % 1024);
 	}
 	if (b[4] >= 144 && b[4] < 193 && b[5] == 1) {   /* D1, subframe 1: bits 61 to 73 are the week, the third word begins with them after the clock's age */
-		uint32_t a, c;
+		uint32_t a[10], c;
 		int week;
 
 		/* word 2: SOW (12 bits), SatH1, AODC (5), URAI (4); word 3: week (13) */
-		w = get32(b + 24) & 0x3fffffff;
-		a = get32(b + 20) & 0x3fffffff;
-		if ((b[6] & 6) != 6 || !bds_word(2, w, &x) || !bds_word(1, a, &c))
+		for (int i = 0; i < 10; i++)
+			a[i] = get32(b + 16 + 4 * i);
+		bds_as_sent(a);
+		if ((b[6] & 6) != 6 || !bds_word(2, a[2] & 0x3fffffff, &x) || !bds_word(1, a[1] & 0x3fffffff, &c))
 			return -1;
 		week = (int)(x >> 17 & 0x1fff) + 1356;
 		return week >= after && week < after + 1024 ? week : -1;
 	}
 	return -1;
+}
+bool kg_page(const struct kg_nav *n, const uint8_t *d, size_t len, struct kg_page *p)
+{
+	uint8_t b[64] = { 0 };
+	uint32_t w[10], x[10];
+	unsigned valid;
+
+	if (len < 16)
+		return false;
+	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));
+	memset(p, 0, sizeof(*p));
+	p->num = kg_from_core(n, b[4]);
+	p->sub = b[5];
+	p->frame = -1;
+	valid = b[6] | b[7] << 8;
+	for (int i = 0; i < 10; i++)
+		w[i] = get32(b + 16 + 4 * i);
+	if (kg_is_glo(p->num)) {
+		uint8_t one[12] = { 0 };
+
+		p->len = 11;
+		glo_bits(one, w);
+		memcpy(p->data, one, 11);
+		return (valid & 15) == 15 && test_glostr(one) && (int)getbitu(one, 1, 4) == p->sub;
+	}
+	p->len = 40;
+	if (kg_is_bds(p->num))
+		bds_as_sent(w);
+	if ((valid & 0x3ff) != 0x3ff || p->sub < 1 || p->sub > 5)
+		return false;
+	for (int i = 0; i < 10; i++) {
+		if (!(kg_is_bds(p->num) ? bds_word(i, w[i] & 0x3fffffff, &x[i]) : gps_word(w[i], &x[i])))
+			return false;
+		setbitu(p->data, 32 * i + 2, 30, w[i] & 0x3fffffff);
+	}
+	if (p->sub > 3 && kg_is_bds(p->num))
+		p->frame = x[1] >> 10 & 0x7f;           /* the page has its number in it */
+	else if (p->sub > 3 && p->num <= 32)            /* follows from the time: 25 pages, the first one at the start of the week. x[1] has the time of the next subframe */
+		p->frame = (int)(((x[1] >> 7) + 100799) % 100800 / 5 % 25) + 1;
+	return true;
 }
 int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now)
 {
@@ -327,12 +397,16 @@ int kg_nav_message(struct kg_nav *n, const uint8_t *d, size_t len, gtime_t now)
 	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));        /* zeros at the end are not sent */
 	for (int i = 0; i < 10; i++)
 		w[i] = get32(b + 16 + 4 * i);
-	num = b[4];
+	num = kg_from_core(n, b[4]);
 	if (num >= 1 && num <= 32)
-		return gps_message(n, num, b[5], w, b[6] | b[7] << 8, now);
+		return gps_message(n, SYS_GPS, num, b[5], w, b[6] | b[7] << 8, now);
 	if (num >= 70 && num <= 83)
 		return glo_message(n, num, b[5], w, b[6] | b[7] << 8, get32(b + 12) * 0.01, now);
-	if (num >= 139 && num < 193)
+	if (kg_is_qzs(num))
+		return gps_message(n, SYS_QZS, num - 18, b[5], w, b[6] | b[7] << 8, now);
+	if (kg_is_bds(num)) {
+		bds_as_sent(w);
 		return bds_message(n, num - 138, b[5], w, b[6] | b[7] << 8, now);
+	}
 	return 0;
 }

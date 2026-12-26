@@ -51,6 +51,7 @@ bool kg_session_firmware(struct kg_session *s, const char *path)
 	free(s->fw);
 	s->fw = malloc(1 << 20);
 	s->fwlen = fread(s->fw, 1, 1 << 20, f);
+	s->eng.nav.ours = memmem(s->fw, s->fwlen, "open-exynos-gnss", 16) != NULL;
 	fclose(f);
 	return s->fwlen > 0x204;
 }
@@ -236,10 +237,13 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 		s->again = s->lost_clock = true;
 		break;
 	case 0x51: {
+		struct kg_page page;
 		char id[16];
 		gtime_t t = kg_time(&s->eng, s->eng.clock ? s->eng.clock : clock_now(s));
 		int sat, week = kg_week(m->data, m->len, KG_WEEK), have = -1;
 
+		if (s->page && kg_page(&s->eng.nav, m->data, m->len, &page))
+			s->page(s->arg, &page);
 		if (t.time)
 			time2gpst(t, &have);
 		if (week >= 0 && week == s->week && abs(week - have) > 1) {     /* twice the same: the system's clock is wrong, or there is none */
@@ -359,7 +363,7 @@ bool kg_orbits_save(const struct kg_nav *n, const char *path)
 	if (!f)
 		return false;
 	o.rnxver = 304;
-	o.navsys = SYS_GPS | SYS_GLO | SYS_CMP;
+	o.navsys = SYS_GPS | SYS_GLO | SYS_CMP | SYS_QZS;
 	strcpy(o.prog, "kgnss");
 	outrnxnavh(f, &o, &n->nav);
 	for (int i = 0; i < n->nav.n; i++)
@@ -462,7 +466,7 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 		int sys = satsys(all->eph[i].sat, NULL);
 		eph_t *o = &n->nav.eph[all->eph[i].sat - 1];
 
-		if ((sys == SYS_GPS || sys == SYS_CMP) && fabs(timediff(all->eph[i].toe, now)) < 14 * 86400 && /* old ones are the start for predict.c */
+		if ((sys & (SYS_GPS | SYS_CMP | SYS_QZS)) && fabs(timediff(all->eph[i].toe, now)) < 14 * 86400 && /* old ones are the start for predict.c */
 		    (!o->sat || fabs(timediff(all->eph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
 			used += !o->sat;
 			*o = all->eph[i];

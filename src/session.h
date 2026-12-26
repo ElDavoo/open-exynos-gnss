@@ -23,6 +23,7 @@ struct kg_session {
 	gtime_t (*now)(void *);         /* GPS time of the system, .time = 0: unknown */
 	void (*log)(void *, const char *);
 	void (*epoch)(void *, struct kg_session *);     /* once per second, eng.fix may be invalid */
+	void (*page)(void *, const struct kg_page *);   /* a part of a navigation message; may be NULL */
 	void *arg;
 	FILE *record;                   /* everything that comes from the core, for replay.c */
 	bool chat;                      /* pass the core's own messages to log */

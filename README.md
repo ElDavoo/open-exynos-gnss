@@ -18,21 +18,28 @@ The **firmware of the core** has an open replacement, too: [open-exynos-gnss-fir
 Tested on one SM-T585, indoors at a window, in December 2026, with the open firmware on the core and no file of Samsung's:
 
 - GPSTest shows a position 28 s after the start, with 10 of 11 satellites (GPS and BeiDou), without any download: most orbits were calculated from those of some hours before
-- Command line runs with current orbits: first position after 10 to 30 s, 12 to 16 satellites, scatter 3 to 6 m. The mean positions are within about 10 m of those with Samsung's firmware at the same window; at another window with strong reflections both kinds of runs differed among themselves by 25 to 40 m
+- Command line runs with current orbits: first position after 6 to 30 s, 7 to 16 satellites. Median error in 25 recordings of about a minute at two windows and outdoors: 12 m with the vendor's firmware on the core (11 recordings, 4 to 37 m), 14 m with the open one (14 recordings, 5 to 68 m). The large errors are at a window with only three or four strong satellites, all on one side
+- Raw measurements and the satellites' original messages for apps (`GnssMeasurement`, `GnssNavigationMessage`): in Android, 45 events in 50 s with up to 8 satellites, and GPS subframes 1 to 5 of three satellites, tried with [`android/Nav.java`](android/Nav.java). Positions calculated from nothing but these values agree with the library's own (`replay -a`)
 - Orbits calculated forward by the device (`src/predict.c`), against what the satellites sent later: GPS and BeiDou 45 m after 16 hours and 200 to 250 m after 2.5 days (3D, median), clocks 1 to 3 m. GLONASS 110 m and 500 m. The position of the Earth's pole, which this needs, is found from four received orbits to 0.01 seconds of arc
 - Assisted GPS (SUPL, `src/supl.c`): all 32 GPS orbits in about one second. In Android, with all stored orbits deleted, the first position came after 28, 45 and 58 s, and once not within 110 s; without assistance never within 110 s (4 of 4). The server sends GPS only, and few GPS satellites can be seen from that window. With older orbits of its own the library needs 25 to 33 s without any network
 - Works again after deep sleep, 3 of 3 times, with a position after 17 to 20 s
 - The week of GPS (1024 weeks, next rollover in 2038) is completed with BeiDou's full week number or, without it, with the date of the software. A wrong clock of the system does not matter: tested with one hour off (first position after 34 s) and without any clock (time and week found, but too few satellites for a position in that test)
 - Runs in Android's GNSS service with SELinux enforcing
 
-**Versions before 25 December 2026 had a rounding error of up to 71 m in every single measurement.** Please update.
+**Please update** if your version is older than 26 December 2026:
+
+- Before 25 December every single measurement had a rounding error of up to 71 m.
+- Before 26 December, **with the vendor's firmware on the core**, the speed of BeiDou and GLONASS satellites was taken 1.1 m/s wrong, and the messages of BeiDou satellites were not understood. Median error in eleven recordings at two windows,
+  before and after the correction: 36.7 → 16.2 m, 11.0 → 6.7, 78.4 → 24.9, 35.6 → 14.1, 20.4 → 14.5, 208 → 9.5, 36.7 → 10.8, 22.9 → 19.5, 413 → 103 (only 30 positions), 24.8 → 11.0, 28.2 → 11.2. With the open firmware nothing changes.
+- Later on 26 December: weak signals count much less. Behind walls they often are only reflections, 15 to 75 m too long, and pulled the position to one side. The delays between the systems are now known within 5 m instead of 15. Median error with the open firmware 24 → 14 m in the same 13 recordings.
 
 Not tested or missing:
 
 - Outdoors, moving (only simulated), and over many hours; battery use
 - Heights can be wrong by 40 m at a window, where most satellites are on one side
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
-- Galileo, QZSS and SBAS; raw measurements for apps (`GnssMeasurement`)
+- QZSS (Japan and its neighbours) is written, but was never received: no such satellite can be seen from Europe. Tested are only the codes (calculated in two ways), the messages (packed and read again) and a simulated position in Tokyo
+- Galileo and SBAS
 
 ## Devices with this chip
 

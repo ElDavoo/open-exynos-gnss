@@ -66,14 +66,14 @@ static gtime_t sent(int num, double t, gtime_t near)
 	double period = 604800, d;
 	gtime_t base;
 
-	if (num >= 70 && num <= 83) {           /* Moscow day */
+	if (kg_is_glo(num)) {                   /* Moscow day */
 		period = 86400;
 		base = utc2gpst(timeadd((gtime_t){ 0 }, -10800));
 	} else {
-		base = num < 70 ? gpst2time(0, 0) : bdt2gpst(bdt2time(0, 0));
+		base = kg_is_bds(num) ? bdt2gpst(bdt2time(0, 0)) : gpst2time(0, 0);
 	}
 	/* leap seconds: those of now, not of 1970 */
-	if (num >= 70 && num <= 83)
+	if (kg_is_glo(num))
 		base = timeadd((gtime_t){ 0 }, -10800 + timediff(near, gpst2utc(near)));
 	/* whole seconds first: a difference of 1.5e9 s as one double is only good to 0.24 us, 71 m */
 	d = fmod(difftime(near.time, base.time), period) + (near.sec - base.sec) - t;
@@ -89,7 +89,7 @@ static void read_measurements(struct kg_engine *e, const uint8_t *b, int n)
 		struct kg_meas *m = &e->meas[e->nmeas++];
 
 		memset(m, 0, sizeof(*m));
-		m->num = r[0];
+		m->num = kg_from_core(&e->nav, r[0]);
 		m->sat = kg_sat(&e->nav, m->num);
 		m->flags = get16(r + 2);
 		m->trx = ((int32_t)(get32(r + 4) - (uint32_t)e->clock) + (r[8] & 127) / 128.0) / KG_TICK;
@@ -120,7 +120,7 @@ static int observations(struct kg_engine *e, gtime_t t, obsd_t *obs, struct kg_m
 		o->sat = m->sat;
 		o->rcv = 1;
 		o->code[0] = sys == SYS_CMP ? CODE_L2I : CODE_L1C;
-		o->D[0] = m->freq - (sys == SYS_CMP ? KG_IF * (1 - freq / FREQL1) : sys == SYS_GLO ? 5.9 : 0);
+		o->D[0] = m->freq - kg_offset(&e->nav, sys);
 		o->P[0] = CLIGHT * (timediff(t, sent(m->num, m->ttx, t)) + m->trx * (1 + o->D[0] / freq));
 		o->SNR[0] = m->cn0;
 		for (int k = 0; e->run && k < KG_SLOTS; k++)
@@ -139,16 +139,18 @@ static int observations(struct kg_engine *e, gtime_t t, obsd_t *obs, struct kg_m
 static double noise(double cn0) { return 1.5 + 2.5 * pow(10, fmax(0, 30 - cn0) / 20); }
 static double echo(double cn0, double el, int sys)
 {
-	double s = 3 + 3 * pow(10, fmax(0, 32 - cn0) / 20) + 1 / sin(fmax(el, 5 * D2R));
+	/* Much steeper than noise: behind walls a weak signal often is only the reflection, 15 to 75 m too long at 12 to 18 dB-Hz */
+	double s = 3 + 3 * pow(10, fmax(0, 32 - cn0) / 12) + 1 / sin(fmax(el, 5 * D2R));
 
 	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : s;
 }
 #define ECHO_TIME 20.0
+#define WEAK 20                         /* dB-Hz */
 
-/* The receiver's own delays of the other systems against GPS, measured on an SM-T585 */
-#define GLO_BIAS 52.0
-#define BDS_BIAS -12.0
-#define BIAS_SIGMA 15.0
+/* The receiver's own delays of the other systems against GPS, from 17 recordings with an SM-T585, with both firmwares the same within 5 m */
+#define GLO_BIAS 47.0
+#define BDS_BIAS -16.0
+#define BIAS_SIGMA 5.0
 
 /* range rate that is left if the receiver stands still; the clock error is still in it */
 static double range_rate(const obsd_t *o, const double *rs, const double *dts, const double *los, const double *x, const nav_t *nav)
@@ -401,7 +403,8 @@ static int find_slot(struct kg_engine *e, int sat, double now, double var)
 	return best;
 }
 
-static bool update(struct kg_engine *e, const double *h, double v, double var, double gate)
+/* up: from how many sigma on a value that is too large gets less weight. A reflection only makes a range longer */
+static bool update(struct kg_engine *e, const double *h, double v, double var, double gate, double up)
 {
 	double PH[KG_NX], s = var;
 
@@ -414,8 +417,10 @@ static bool update(struct kg_engine *e, const double *h, double v, double var, d
 		s += h[i] * PH[i];
 	if (v * v > gate * gate * s)
 		return false;
-	if (v * v > SQ(HUBER) * s)            /* suspicious: less weight (Huber) */
-		s = fabs(v) / HUBER * sqrt(s);
+	if (v < 0)
+		up = HUBER;
+	if (v * v > SQ(up) * s)               /* suspicious: less weight (Huber) */
+		s = fabs(v) / up * sqrt(s);
 	for (int i = 0; i < KG_NX; i++)
 		e->x[i] += PH[i] / s * v;
 	for (int i = 0; i < KG_NX; i++)
@@ -454,20 +459,25 @@ static void standing(struct kg_engine *e, double dt)
 		double h[KG_NX] = { 0 };
 
 		h[X_V + i] = 1;
-		update(e, h, -e->x[X_V + i], SQ(0.1), 1e9);
+		update(e, h, -e->x[X_V + i], SQ(0.1), 1e9, HUBER);
 	}
 }
 
 static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas **who, int n)
 {
 	double rs[6 * KG_MAXMEAS], dts[2 * KG_MAXMEAS], var[KG_MAXMEAS];
-	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0;
+	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0, strong = 0;
 
 	satposs(obs[0].time, obs, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
+	for (int i = 0; i < n; i++)
+		strong += obs[i].SNR[0] >= WEAK;
 	for (int i = 0; i < n; i++) {
 		double h[KG_NX] = { 0 }, los[3], pos[3], azel[2], r, ion = 0, vi, tro = 0, vt, freq, sg, rate;
 		bool ok;
 		int sys = satsys(obs[i].sat, NULL);
+
+		if (strong >= 7 && obs[i].SNR[0] < WEAK)
+			continue;                       /* only adds reflections */
 
 		ecef2pos(e->x, pos);
 		r = geodist(rs + 6 * i, e->x, los);
@@ -521,7 +531,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 			who[i]->res = v;
 			who[i]->sg = sqrt(SQ(sg) + SQ(ec));
 			range = obs[i].P[0] + who[i]->cycles * CLIGHT / freq;
-			ok = update(e, h, v, SQ(sg), 4);
+			ok = update(e, h, v, SQ(sg), 4, 1);
 
 			memset(h, 0, sizeof(h));
 			/* range rate if the tablet stood still and the clock was right */
@@ -541,7 +551,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 				h[X_V + k] = -los[k];
 			h[X_D] = 1;
 			/* fails when the core has locked on a wrong frequency, 25 or 50 Hz off */
-			if (update(e, h, rate + dot3(e->x + X_V, los) - e->x[X_D], SQ(sg), 3))
+			if (update(e, h, rate + dot3(e->x + X_V, los) - e->x[X_D], SQ(sg), 3, HUBER))
 			for (int k = 0; k < 4; k++) {
 				for (int l = 0; l < 4; l++)
 					e->sa[k][l] += (k < 3 ? h[X_V + k] : 1) * (l < 3 ? h[X_V + l] : 1) / SQ(sg);
