@@ -218,7 +218,9 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 			say(s, "core: %.*s", (int)strnlen((const char *)m->data + 16, m->len - 16), m->data + 16);
 		break;
 	case 0x4d:
-		say(s, "firmware %.*s", (int)m->len - 4, m->data + 4);
+		if (m->len < 4)
+			break;
+		say(s, "firmware %.*s", (int)(m->len - 4), m->data + 4);
 		s->ours = m->len > 16 && !memcmp(m->data + 4, "open-exynos", 11);
 		break;
 	case 0x50:                              /* only our own firmware: the answer to the same message */

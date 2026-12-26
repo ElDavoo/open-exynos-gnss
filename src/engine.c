@@ -33,12 +33,14 @@ const double *kg_where(const struct kg_engine *e, double *unc)
 	return e->run ? e->x : guess ? e->guess : e->hinted ? e->hint : NULL;
 }
 
+/* The core's clock counts from its start: more than a month later or earlier is nonsense */
+#define LONGEST (30 * 86400.0)
 gtime_t kg_time(const struct kg_engine *e, uint64_t clock)
 {
 	gtime_t none = { 0 };
 	double dt = (double)(int64_t)(clock - e->t0) / KG_TICK;
 
-	if (!e->g0.time)
+	if (!e->g0.time || !(fabs(dt) < LONGEST))
 		return none;
 	return timeadd(e->g0, e->run ? dt - (e->x[X_B] + e->x[X_D] * (dt - (double)(int64_t)(e->clock - e->t0) / KG_TICK)) / CLIGHT : dt);
 }
@@ -664,12 +666,16 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 	obsd_t obs[KG_MAXMEAS];
 	struct kg_meas *who[KG_MAXMEAS];
 	gtime_t t;
+	uint64_t clock;
 	int n, used;
 
 	if (len < 8)
 		return false;
 	memcpy(b, d, len < sizeof(b) ? len : sizeof(b));        /* zeros at the end are not sent */
-	e->clock = get32(b + 4) | (uint64_t)get32(b + 8) << 32;
+	clock = get32(b + 4) | (uint64_t)get32(b + 8) << 32;
+	if (e->g0.time && !(fabs((double)(int64_t)(clock - e->t0) / KG_TICK) < LONGEST))
+		return false;
+	e->clock = clock;
 	if (e->g0.time && e->epochs % 10 == 0) {
 		double unc;
 		const double *p = kg_where(e, &unc);
@@ -711,11 +717,13 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 		n = observations(e, t, obs, who);
 	}
 	used = n ? filter_epoch(e, obs, who, n) : 0;
+	if (!(fabs(e->x[X_D]) < 20e-6 * CLIGHT) || !(norm(e->x, 3) < 1e8) || !(norm(e->x + X_V, 3) < 1e4))
+		e->bad = 5;                     /* no crystal is that wrong, and nobody that far away or fast */
 	if (e->bad >= 5) {
 		e->run = false;
 		e->guess_unc = 0;
 		e->tunc = 2.5;
-		e->coff = e->x[X_D] / CLIGHT;
+		e->coff = fabs(e->x[X_D]) < 20e-6 * CLIGHT ? e->x[X_D] / CLIGHT : 0;
 		e->cunc = 300;
 		return false;
 	}

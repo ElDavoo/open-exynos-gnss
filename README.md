@@ -66,6 +66,10 @@ It asks only while an app uses GPS, only if "assisted GPS" is on (`settings get 
 - `src/predict.c`: orbits for later days, by numerical integration
 - `scripts/predict-orbits.py`: the predicted orbits of the IGS (SP3) as broadcast orbits, for those who want to offer downloads
 
+## Security
+
+The library runs in a system service and takes data from outside: from the core (whose messages follow what the radio receives) and, with assisted GPS, from a server. `scripts/fuzz.sh core` and `scripts/fuzz.sh supl` run this code with random and changed input under address and undefined behaviour checks (clang, libFuzzer). On 26 December that found four faults, now corrected: a version message shorter than four bytes was read beyond its end, and a senseless clock, time or frequency of the core was calculated with instead of refused. After that 120,000 inputs made from real recordings, and 380,000 for the server's answers, found nothing more. Not covered: orbit files, which only the library itself writes.
+
 ## Building
 
 ```sh

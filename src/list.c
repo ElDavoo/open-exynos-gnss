@@ -72,7 +72,7 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 	struct kg_view v[60];
 	bool tracked[60];
 	gtime_t t = kg_time(e, clock);
-	double tow = 0, clkoff = KG_IF + (e->run ? e->x[X_D] / CLIGHT : e->coff) * FREQL1, unc = e->run ? 32 : e->cunc;
+	double tow = 0, clkoff = KG_IF + fmin(fmax(e->run ? e->x[X_D] / CLIGHT : e->coff, -20e-6), 20e-6) * FREQL1, unc = e->run ? 32 : e->cunc;
 	bool fine = e->run || e->tunc < 0.05;   /* the time is good for a prediction within a data bit */
 	double where;
 	const double *p = kg_where(e, &where);
@@ -175,7 +175,7 @@ size_t kg_list(const struct kg_engine *e, uint64_t clock, uint8_t seq, uint8_t *
 		put(&o, exact ? 0 : fine ? 10 : 2510, 4);
 		put(&o, (uint32_t)ms, 2);
 		put(&o, exact ? 0 : 10, 2);
-		put(&o, (uint32_t)((clkoff - v[i].freq) / KG_NCO), 4);
+		put(&o, (uint32_t)(fmax(clkoff - v[i].freq, 0) / KG_NCO), 4);
 		put(&o, (uint32_t)((exact ? 55 : (fine ? 170 : 1100) + unc + far) / KG_NCO), 4);
 		put(&o, exact ? tracked[i] ? 0x10001 : 1 : fine ? 0x200 : 0x10200, 4);
 		put(&o, (uint32_t)(v[i].az / 2), 1);
