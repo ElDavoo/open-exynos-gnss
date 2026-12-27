@@ -80,7 +80,7 @@ u32 size, u8 satellite, u8 subframe or string, u16 one bit per valid word, u32, 
 |---|---|
 | 1-32 | GPS |
 | 70-83 | GLONASS **frequency channel** + 77 (channels -7 to 6). The satellite itself is only known from its navigation data |
-| 120-138 | SBAS |
+| 120-138 | SBAS (this software uses 221-240 for 139 to 158; the core knows none of them) |
 | 139-175 | BeiDou + 138 |
 | 193, 194 | QZSS |
 

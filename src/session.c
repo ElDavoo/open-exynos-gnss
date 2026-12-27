@@ -177,6 +177,120 @@ static double cpu_time(void)
 	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
 	return t.tv_sec + t.tv_nsec * 1e-9;
 }
+/* SBAS in the same samples. The search takes a second or more, so nobody waits for it: geo_prepare() copies the samples while the job is done, geo_search() runs after it, geo_take() is for the thread
+ * of the session. First those that were there before, then another one: mostly one that should be above the horizon. They are moved sometimes, so the others get a turn, too */
+enum { GEO_IDLE, GEO_READY, GEO_DONE };
+static void geo_prepare(struct kg_galileo *r, const uint8_t *ring, uint64_t mask, uint64_t end, uint64_t first)
+{
+	const uint64_t want = (uint64_t)(KG_TICK / 4 * 1.004);
+	double unc, now = kg_boottime();
+	const double *p = kg_where(&r->eng, &unc);
+	struct kg_geo_search *g = &r->search;
+	int next = -1;
+	bool any = false;
+
+	if (__atomic_load_n(&g->state, __ATOMIC_ACQUIRE) != GEO_IDLE || !p || !r->eng.run || end < want)
+		return;
+	g->n = 0;
+	for (int i = 0; i < SBAS_N; i++) {
+		any |= r->geo[i].sure && now - r->geo[i].seen < 600;
+		if (r->geo[i].seen && now - r->geo[i].seen < 100 && !(r->follow && kg_follow_has(r->follow, SBAS_MIN + i)) && g->n < 3) {
+			g->prn[g->n] = SBAS_MIN + i;
+			g->steps[g->n] = 1;
+			g->freq[g->n++] = r->geo[i].freq;
+		}
+	}
+	/* all were tried and nothing is there: only seldom, for the battery */
+	if (g->rounds < 2 || any || r->jobs % 6 == 0) {
+		if (g->turn++ % 5 == 4) {
+			next = g->other++ % SBAS_N;
+		} else {
+			for (int k = 0; k < SBAS_N && next < 0; k++) {
+				int i = g->likely++ % SBAS_N;
+				double el = kg_sbas_elevation(SBAS_MIN + i, p, NULL);
+
+				if (i == SBAS_N - 1)
+					g->rounds++;
+				if (el > 0 && el < 90)
+					next = i;
+			}
+		}
+		for (int k = 0; k < g->n && next >= 0; k++)
+			if (g->prn[k] == SBAS_MIN + next)
+				next = -1;
+		if (next >= 0 && !(r->follow && kg_follow_has(r->follow, SBAS_MIN + next))) {
+			g->prn[g->n] = SBAS_MIN + next;
+			g->steps[g->n] = 3;
+			g->freq[g->n++] = r->eng.x[X_D] / CLIGHT * FREQL1;
+		}
+	}
+	if (!g->n || (!g->raw && !(g->raw = malloc(want))))
+		return;
+	for (uint64_t at = end - want, k = 0; k < want; ) {     /* around the end of the ring */
+		uint64_t from = (at + k) & mask, len = want - k < mask + 1 - from ? want - k : mask + 1 - from;
+
+		memcpy(g->raw + k, ring + from, len);
+		k += len;
+	}
+	g->end = want;
+	g->first = first + 4 * (end - want);
+	g->time = now;
+	g->state = GEO_READY;           /* the same thread goes on */
+}
+static void geo_search(struct kg_galileo *r)
+{
+	struct kg_geo_search *g = &r->search;
+	double c0 = cpu_time();
+
+	if (g->state != GEO_READY)
+		return;
+	for (int k = 0; k < g->n && !r->stop; k++)
+		g->found[k] = kg_sbas_find(g->raw, ~0ull, g->end, 1000, g->prn[k], g->freq[k], g->steps[k], &g->hit[k]);
+	g->cpu += cpu_time() - c0;
+	__atomic_store_n(&g->state, r->stop ? GEO_IDLE : GEO_DONE, __ATOMIC_RELEASE);
+}
+static void geo_take(struct kg_session *s)
+{
+	struct kg_galileo *r = &s->raw;
+	struct kg_geo_search *g = &r->search;
+	char b[100] = "";
+	int o = 0;
+
+	if (__atomic_load_n(&g->state, __ATOMIC_ACQUIRE) != GEO_DONE)
+		return;
+	for (int k = 0; k < g->n; k++) {
+		const struct kg_sbas_hit *h = &g->hit[k];
+		int i = g->prn[k] - SBAS_MIN;
+		double len = KG_TICK * 1e-3 * (1 + h->freq / FREQL1), age, d;
+		uint64_t c = g->first + (uint64_t)floor(h->tick);
+
+		if (!g->found[k])
+			continue;
+		if (r->geo[i].seen) {           /* the code of a GPS satellite can look a little like this one, but moves on */
+			d = (double)(c - r->geo[i].clock) / len;
+			age = g->time - r->geo[i].seen;
+			r->geo[i].sure = age < 300 && fabs(d - floor(d + 0.5)) * 1023 < 3 + 0.08 * age;
+		}
+		r->geo[i].seen = g->time;
+		r->geo[i].clock = c;
+		r->geo[i].part = h->tick - floor(h->tick);
+		r->geo[i].freq = h->freq;
+		r->geo[i].cn0 = h->cn0;
+		r->geo[i].fresh = true;
+		if (o < (int)sizeof(b) - 20)
+			o += snprintf(b + o, sizeof(b) - o, " S%d %.1f%s", SBAS_MIN + i, h->cn0, r->geo[i].sure ? "" : "?");
+		if (s->follow && r->geo[i].sure && h->cn0 > 23) {
+			/* the search took a while, and the samples of then may be gone: some whole periods later */
+			age = floor((kg_boottime() - g->time) * 1000) * len;
+			d = h->tick + age;
+			kg_follow_geo(s->follow, SBAS_MIN + i, g->first + (uint64_t)floor(d), d - floor(d), h->freq);
+		}
+	}
+	g->searches += g->n;
+	if (o || g->turn % 20 == 0)
+		say(s, "SBAS:%s; %u searches so far, %.1f s of a processor each", o ? b : " none", g->searches, g->cpu / g->searches);
+	g->state = GEO_IDLE;
+}
 static void raw_found(struct kg_galileo *r, const uint8_t *ring, uint64_t mask, uint64_t end, uint64_t first, double c0, int late)
 {
 	int n = kg_gal_measure(&r->eng, ring, mask, end, RAW_TENTHS, first, r->found, sizeof(r->found)), o;
@@ -190,6 +304,7 @@ static void raw_found(struct kg_galileo *r, const uint8_t *ring, uint64_t mask, 
 			o += snprintf(r->text + o, sizeof(r->text) - o, " E%02d %.0f", i, cn0);
 	}
 	r->fresh = n > 0;
+	geo_prepare(r, ring, mask, end, first);
 }
 /* the same out of the endless stream; what is found there can be followed */
 static void raw_follow(struct kg_galileo *r)
@@ -283,6 +398,7 @@ static void *raw_thread(void *arg)
 			else
 				raw_job(r);
 			__atomic_store_n(&r->busy, false, __ATOMIC_RELEASE);
+			geo_search(r);
 		}
 		usleep(50000);
 	}
@@ -300,6 +416,8 @@ static void raw_stop(struct kg_session *s)
 	kg_nav_free(&r->eng.nav);
 	free(r->ring);
 	r->ring = NULL;
+	free(r->search.raw);
+	memset(&r->search, 0, sizeof(r->search));
 	r->running = r->busy = r->fresh = false;
 	kg_follow_free(s->follow);
 	s->follow = r->follow = NULL;
@@ -384,6 +502,9 @@ void kg_session_osnma(struct kg_session *s, bool on)
 }
 /* two wrong ones, or four that were put together: out, until ten minutes have passed or a right one comes */
 static bool forged(const struct kg_session *s, int prn) { return s->trust[prn].bad >= 4 && kg_boottime() - s->trust[prn].wrong < 600; }
+#ifdef KG_FAKE_SBAS
+#include "../test/fake-sbas.h"
+#endif
 static void follow_epoch(struct kg_session *s)
 {
 	int prn, week = 0;
@@ -401,7 +522,12 @@ static void follow_epoch(struct kg_session *s)
 	 * that can be followed has a right signature. Something wrong is looked at until it is over.
 	 */
 	{
-		bool app = s->reading && s->reading(s->arg), bad = false, all = s->follow != NULL, strong = app;
+		bool app = s->reading && s->reading(s->arg), bad = false, all = s->follow != NULL, strong = app, geo = false;
+
+		/* SBAS: four minutes bring the whole ionosphere, good for ten. The corrections of orbits and clocks only count while it is followed */
+		for (int i = 0; i < SBAS_N; i++)
+			geo |= s->raw.geo[i].sure && s->raw.geo[i].cn0 > 25 && now - s->raw.geo[i].seen < 120;
+		geo &= !s->geo_read || now - s->geo_read > 600;
 
 		for (int i = 1; i <= 36; i++) {
 			double cn0;
@@ -411,6 +537,11 @@ static void follow_epoch(struct kg_session *s)
 			if (s->follow && kg_follow_has(s->follow, i))
 				all &= s->trust[i].good > s->checking;
 		}
+		for (int i = 0; s->follow && i < SBAS_N; i++)
+			if (kg_follow_has(s->follow, SBAS_MIN + i)) {
+				all &= now - s->checking > 240;
+				s->geo_read = now;
+			}
 		if (s->follow && !app && !bad && ((all && now - s->checking > 60) || now - s->checking > 240) && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE)) {
 			uint8_t m[12] = { 12 };
 
@@ -421,10 +552,15 @@ static void follow_epoch(struct kg_session *s)
 			s->checked = now;
 			send_message(s, 0x55, m, sizeof(m));
 		}
-		if (s->sign && s->osnma && s->ours && s->eng.run && s->eng.verified && !s->follow && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE) &&
-		    (app || bad || (strong && (!s->checked || now - s->checked > 1800)))) {
+		if ((s->sign || geo) && s->osnma && s->ours && s->eng.run && s->eng.verified && !s->follow && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE) &&
+		    (app || bad || geo || (strong && (!s->checked || now - s->checked > 1800)))) {
 			uint8_t m[12] = { 12, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
 
+#ifdef KG_FAKE_SBAS
+			fk.on = false;
+			kg_follow_spoil = fake_sbas;
+			kg_follow_spoil_arg = s;
+#endif
 			kg_follow_clear(s->fd);
 			if (send_message(s, 0x55, m, sizeof(m)))
 				s->follow = kg_follow_new(s->fd);
@@ -436,6 +572,21 @@ static void follow_epoch(struct kg_session *s)
 		return;
 	tow = time2gpst(kg_time(&s->eng, s->eng.clock), &week);
 	while (kg_follow_page(s->follow, &prn, &ms, p.data)) {
+		if (prn >= SBAS_MIN) {
+			gtime_t t = kg_time(&s->eng, (uint64_t)ms);
+			double at = time2gpst(t, &p.frame);
+
+			t = timeadd(t, floor(at - 0.13 + 0.5) - at);    /* the way takes 0.12 to 0.14 s */
+			kg_sbas_message(&s->eng.nav, prn, t, p.data);
+			p.num = kg_sbs_num(prn);
+			p.sub = p.data[1] >> 2;         /* the type */
+			p.frame = -1;
+			p.len = 32;
+			if (s->page)
+				s->page(s->arg, &p);
+			p.len = 29;
+			continue;
+		}
 		int w = week - 1024 + (ms * 1e-3 - tow > 302400 ? -1 : 0);      /* Galileo counts from 22 August 1999 */
 
 		if (prn == s->forge || s->forge == 99)
@@ -505,18 +656,61 @@ static void raw_epoch(struct kg_session *s)
 			__atomic_store_n(&r->busy, true, __ATOMIC_RELEASE);
 	}
 }
+/* a record as the core would send it; sent: ms of the week, 0: only the strength is known */
+static void geo_record(uint8_t *r, int prn, uint64_t clock, double part, double freq, double cn0, int64_t sent)
+{
+	int32_t f = (int32_t)lround((KG_IF + freq) / KG_NCO);
+	int c = (int)(cn0 * 10 + 0.5);
+
+	memset(r, 0, 116);
+	r[0] = kg_sbs_num(prn);
+	r[2] = sent > 0 ? 0x29 : 1;
+	sent = (sent + 604800000) % 604800000;
+	for (int i = 0; i < 4; i++) {
+		r[4 + i] = clock >> 8 * i;
+		r[0x18 + i] = (uint32_t)f >> 8 * i;
+		r[0x20 + i] = (uint32_t)(sent / 20) >> 8 * i;
+	}
+	r[8] = (uint8_t)(part * 128);
+	r[0x1e] = sent % 20;
+	r[0x42] = c;
+	r[0x43] = c >> 8;
+}
 /* the records of the thread behind those of the core; d has room for all. Returns the new length */
 static size_t raw_add(struct kg_session *s, uint8_t *d, size_t len)
 {
 	struct kg_galileo *r = &s->raw;
+	struct kg_geo g[KG_GEOS];
+	int ng = s->follow ? kg_follow_geos(s->follow, g) : 0;
 
-	if (__atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || !r->fresh)
-		return len;
-	r->fresh = false;
+	geo_take(s);
 	if (len < 16u + 116u * d[12]) {                 /* zeros at the end are not sent */
 		memset(d + len, 0, 16 + 116u * d[12] - len);
 		len = 16 + 116u * d[12];
 	}
+	for (int i = 0; i < ng && d[12] < KG_MAXMEAS; i++) {
+		int64_t sent = 0;
+
+		if (g[i].epoch) {
+			gtime_t t = kg_time(&s->eng, g[i].epoch);
+			double at = t.time ? time2gpst(t, NULL) : 0;
+
+			sent = t.time ? (int64_t)floor(at - 0.13 + 0.5) * 1000 + g[i].ms : 0;
+		}
+		geo_record(d + 16 + 116 * d[12]++, g[i].prn, g[i].clock, g[i].part, g[i].freq, g[i].cn0, sent);
+		len += 116;
+	}
+	for (int i = 0; i < SBAS_N && d[12] < KG_MAXMEAS; i++)
+		if (r->geo[i].fresh) {
+			r->geo[i].fresh = false;
+			if (!r->geo[i].sure || (s->follow && kg_follow_has(s->follow, SBAS_MIN + i)))
+				continue;
+			geo_record(d + 16 + 116 * d[12]++, SBAS_MIN + i, r->geo[i].clock, r->geo[i].part, r->geo[i].freq, r->geo[i].cn0, 0);
+			len += 116;
+		}
+	if (__atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || !r->fresh)
+		return len;
+	r->fresh = false;
 	for (int i = 0; i < r->found[12] && d[12] < KG_MAXMEAS; i++) {
 		if (forged(s, r->found[16 + 116 * i] - 83))
 			continue;

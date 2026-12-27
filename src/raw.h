@@ -4,7 +4,7 @@
 #include "kgnss.h"
 /* The measurements as Android's GnssMeasurement wants them: every satellite with its own time of arrival, nothing corrected */
 enum { RAW_CODE = 1 << 0, RAW_GAL_CODE = 1 << 10, RAW_GAL_SECOND_CODE = 1 << 11, RAW_BIT = 1 << 1, RAW_SUBFRAME = 1 << 2, RAW_TOW = 1 << 3, RAW_SYMBOL = 1 << 5, RAW_STRING = 1 << 6, RAW_TOD = 1 << 7,
-       RAW_D2_BIT = 1 << 8, RAW_D2_SUBFRAME = 1 << 9, RAW_TOW_KNOWN = 1 << 14, RAW_TOD_KNOWN = 1 << 15, RAW_SECOND_CODE = 1 << 16 };
+       RAW_D2_BIT = 1 << 8, RAW_D2_SUBFRAME = 1 << 9, RAW_SBAS_SYNC = 1 << 13, RAW_TOW_KNOWN = 1 << 14, RAW_TOD_KNOWN = 1 << 15, RAW_SECOND_CODE = 1 << 16 };
 struct kg_raw {
 	int num;                        /* the satellite as the core numbers it */
 	double offset;                  /* ns: received so long after the time of the clock below */

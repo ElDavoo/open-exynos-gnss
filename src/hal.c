@@ -162,16 +162,17 @@ static void constellation(int num, int sat, uint8_t *system, int16_t *svid)
 	else if (kg_is_qzs(num)) { *system = GNSS_CONSTELLATION_QZSS; *svid = num - 18; }
 	else if (kg_is_bds(num)) { *system = GNSS_CONSTELLATION_BEIDOU; *svid = num - 138; }
 	else if (kg_is_gal(num)) { *system = GNSS_CONSTELLATION_GALILEO; *svid = num - 83; }
-	else { *system = GNSS_CONSTELLATION_SBAS; *svid = num; }
+	else { *system = GNSS_CONSTELLATION_SBAS; *svid = kg_sbs_prn(num); }
 }
 /* The satellites in the sentences of NMEA 4.11: GSA (which are used, and what their geometry does to the errors) and GSV (all, four in each). dop: of the whole, HDOP is [2] */
 static void sentences(const GnssSvStatus *sv, const double dop[4], int64_t utc)
 {
-	static const struct { int system, id, add; char talker[3]; } sys[5] = { { GNSS_CONSTELLATION_GPS, 1, 0, "GP" }, { GNSS_CONSTELLATION_GLONASS, 2, 64, "GL" },
-		{ GNSS_CONSTELLATION_GALILEO, 3, 0, "GA" }, { GNSS_CONSTELLATION_BEIDOU, 4, 0, "GB" }, { GNSS_CONSTELLATION_QZSS, 5, -192, "GQ" } };
+	static const struct { int system, id, add; char talker[3]; } sys[6] = { { GNSS_CONSTELLATION_GPS, 1, 0, "GP" }, { GNSS_CONSTELLATION_GLONASS, 2, 64, "GL" },
+		{ GNSS_CONSTELLATION_GALILEO, 3, 0, "GA" }, { GNSS_CONSTELLATION_BEIDOU, 4, 0, "GB" }, { GNSS_CONSTELLATION_QZSS, 5, -192, "GQ" },
+		{ GNSS_CONSTELLATION_SBAS, 1, -87, "GP" } };   /* NMEA: 33 to 64 */
 	char b[120];
 
-	for (int k = 0; k < 5; k++) {
+	for (int k = 0; k < 6; k++) {
 		int used = 0, all = 0, n = 0, at = 0;
 
 		for (int i = 0; i < sv->num_svs; i++)
@@ -219,7 +220,7 @@ static void page(void *arg, const struct kg_page *p)
 	if (!report)
 		return;
 	constellation(p->num, kg_sat(&s.eng.nav, p->num), &system, &m.svid);
-	m.type = system == GNSS_CONSTELLATION_GALILEO ? GNSS_NAVIGATION_MESSAGE_TYPE_GAL_I : system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
+	m.type = system == GNSS_CONSTELLATION_SBAS ? 0x0201 /* SBS in the newer interface */ : system == GNSS_CONSTELLATION_GALILEO ? GNSS_NAVIGATION_MESSAGE_TYPE_GAL_I : system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
 		 GNSS_NAVIGATION_MESSAGE_TYPE_GPS_L1CA;         /* QZSS: the type has no name in this old interface, the number of the satellite tells it */
 	report(&m);
 }
@@ -309,6 +310,13 @@ static void epoch(void *a, struct kg_session *k)
 				o->elevation = v.el;
 				o->azimuth = v.az;
 			}
+		} else if (kg_is_sbs(m->num) && p && unc < 1e6) {       /* until its message with the orbit comes: where it is said to stand */
+			double az = 0, el = kg_sbas_elevation(kg_sbs_prn(m->num), p, &az);
+
+			if (el < 90) {
+				o->elevation = el;
+				o->azimuth = az;
+			}
 		}
 		if (m->used) {
 			o->flags |= GNSS_SV_FLAGS_USED_IN_FIX;
@@ -320,15 +328,18 @@ static void epoch(void *a, struct kg_session *k)
 	}
 	/* Galileo is measured every 5 or 30 s, and stays in the list until the next time */
 	{
-		static GnssSvInfo gal[36];
-		static double seen[36];
+		static GnssSvInfo gal[36 + SBAS_N];
+		static double seen[36 + SBAS_N];
 
 		for (int i = 0; i < sv.num_svs; i++)
 			if (sv.gnss_sv_list[i].constellation == GNSS_CONSTELLATION_GALILEO) {
 				gal[sv.gnss_sv_list[i].svid - 1] = sv.gnss_sv_list[i];
 				seen[sv.gnss_sv_list[i].svid - 1] = t;
+			} else if (sv.gnss_sv_list[i].constellation == GNSS_CONSTELLATION_SBAS && sv.gnss_sv_list[i].svid >= SBAS_MIN && sv.gnss_sv_list[i].svid <= SBAS_MAX) {
+				gal[36 + sv.gnss_sv_list[i].svid - SBAS_MIN] = sv.gnss_sv_list[i];
+				seen[36 + sv.gnss_sv_list[i].svid - SBAS_MIN] = t;
 			}
-		for (int i = 0; i < 36 && sv.num_svs < GNSS_MAX_SVS; i++)
+		for (int i = 0; i < 36 + SBAS_N && sv.num_svs < GNSS_MAX_SVS; i++)
 			if (seen[i] && seen[i] < t && t - seen[i] < 35)
 				sv.gnss_sv_list[sv.num_svs++] = gal[i];
 	}
@@ -360,8 +371,8 @@ static void epoch(void *a, struct kg_session *k)
 		reported = t;
 		g.cb->location_cb(l);
 		time2epoch(u, ep);
-		snprintf(b, sizeof(b), "GNGGA,%02.0f%02.0f%05.2f,%02d%08.5f,%c,%03d%08.5f,%c,1,%02d,%.1f,%.1f,M,%.1f,M,,", ep[3], ep[4], ep[5], (int)la, (la - (int)la) * 60,
-			 f->lat < 0 ? 'S' : 'N', (int)lo, (lo - (int)lo) * 60, f->lon < 0 ? 'W' : 'E', f->used, dop[2], f->alt - sea, sea);
+		snprintf(b, sizeof(b), "GNGGA,%02.0f%02.0f%05.2f,%02d%08.5f,%c,%03d%08.5f,%c,%d,%02d,%.1f,%.1f,M,%.1f,M,,", ep[3], ep[4], ep[5], (int)la, (la - (int)la) * 60,
+			 f->lat < 0 ? 'S' : 'N', (int)lo, (lo - (int)lo) * 60, f->lon < 0 ? 'W' : 'E', f->sbas >= 4 ? 2 : 1, f->used, dop[2], f->alt - sea, sea);
 		nmea(b, ms);
 		sentences(&sv, dop, ms);
 		snprintf(b, sizeof(b), "GNRMC,%02.0f%02.0f%05.2f,A,%02d%08.5f,%c,%03d%08.5f,%c,%.2f,%.1f,%02.0f%02.0f%02.0f,,,A", ep[3], ep[4], ep[5], (int)la, (la - (int)la) * 60,

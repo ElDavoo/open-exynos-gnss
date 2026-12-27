@@ -68,6 +68,7 @@ cc_library_static {
     srcs: [
         "src/gal.c",
         "src/galnav.c",
+        "src/geo.c",
     ],
     cflags: [
         "-O3",
@@ -81,6 +82,7 @@ cc_library_static {
     srcs: [
         "src/betp.c",
         "src/engine.c",
+        "src/fft.c",
         "src/follow.c",
         "src/list.c",
         "src/nav.c",
@@ -88,6 +90,7 @@ cc_library_static {
         "src/p521.c",
         "src/predict.c",
         "src/raw.c",
+        "src/sbas.c",
         "src/session.c",
         "src/supl.c",
     ],

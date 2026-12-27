@@ -55,6 +55,8 @@ int kg_raw(const struct kg_engine *e, struct kg_raw_clock *c, struct kg_raw *out
 			r->state |= RAW_SYMBOL | RAW_STRING | RAW_TOD_KNOWN | (m->flags & 8 ? RAW_TOD : 0);
 		else if (bds && (c_no <= 5 || c_no >= 59))      /* these do not move, and send ten times as fast */
 			r->state = RAW_CODE | RAW_D2_BIT | RAW_D2_SUBFRAME | RAW_TOW_KNOWN | (m->flags & 8 ? RAW_TOW : 0);
+		else if (kg_is_sbs(m->num))                     /* a message of one second */
+			r->state = RAW_CODE | RAW_BIT | RAW_SBAS_SYNC | RAW_TOW_KNOWN | RAW_TOW;
 		else if (kg_is_gal(m->num))                     /* pilot E1-C: 100 ms by its second code, the rest from the position */
 			r->state = RAW_GAL_CODE | RAW_GAL_SECOND_CODE | RAW_TOW_KNOWN;
 		else

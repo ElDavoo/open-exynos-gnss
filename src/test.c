@@ -222,6 +222,82 @@ static void session(const char *name, const char *rnx, gtime_t t, double lat, do
 	kg_engine_free(&truth);
 }
 
+/* ---- SBAS: the clocks and heights of the GPS satellites are not where their orbits say, and only the messages know it ---- */
+static void field(uint8_t *b, int at, int n, int v) { setbitu(b, at, n, (uint32_t)v & ((n < 32 ? 1u << n : 0) - 1)); }
+static double sbas(const char *rnx, gtime_t t, bool with)
+{
+	static struct kg_engine e, truth;
+	double p[3], pos[3] = { 45 * D2R, 9 * D2R, 100 }, v[3] = { 0 }, off[33], err = 0;
+	uint8_t b[0x15d4], m[32];
+	int used = 0;
+
+	kg_engine_init(&e);
+	kg_engine_init(&truth);
+	e.nav.ours = truth.nav.ours = true;
+	kg_orbits_load(&e.nav, rnx, t);
+	kg_orbits_load(&truth.nav, rnx, t);
+	memset(e.nav.sigma, 0, sizeof(e.nav.sigma));    /* as if the satellites had sent them */
+	pos2ecef(pos, p);
+	for (int i = 1; i <= 32; i++) {
+		eph_t *o = &truth.nav.nav.eph[satno(SYS_GPS, i) - 1];
+
+		off[i] = 0.125 * (rand() % 200 - 100);  /* m, up to 12.5 */
+		o->f0 += off[i] / CLIGHT;
+	}
+	kg_set_position(&e, 45, 9, 0, 100e3);
+	kg_set_time(&e, 1000, t);
+	for (int i = 0; i < 300; i++) {
+		uint64_t clock = 1000 + (uint64_t)(i * KG_TICK);
+		gtime_t now = timeadd(t, i);
+		size_t n = measure(&truth, now, p, v, clock, 0, 0.5, -1, 0, b);
+
+		if (with) {
+			memset(m, 0, 32);
+			if (i % 10 == 0) {              /* type 1: for GPS 1 to 32 */
+				field(m, 8, 6, 1);
+				for (int k = 1; k <= 32; k++)
+					field(m, 13 + k, 1, 1);
+				field(m, 224, 2, 2);
+			} else if (i % 10 < 4) {        /* types 2 to 4: fast. The system's clock is 5 m beside GPS time */
+				int k0 = 13 * (i % 10 - 1);
+
+				field(m, 8, 6, 1 + i % 10);
+				field(m, 16, 2, 2);
+				for (int k = 0; k < 13; k++) {
+					int prn = k0 + k + 1;
+
+					field(m, 18 + 12 * k, 12, prn <= 32 ? (int)round((off[prn] + 5) / 0.125) : 0);
+					field(m, 174 + 4 * k, 4, prn <= 32 ? 5 : 15);
+				}
+			} else {                        /* type 25: long term, four satellites each. Here only which orbit is meant */
+				field(m, 8, 6, 25);
+				for (int k = 0; k < 4; k++) {
+					int prn = ((i / 10 * 6 + i % 10 - 4) * 4 + k) % 32 + 1, at = 14 + k / 2 * 106 + 1 + k % 2 * 51;
+
+					field(m, at, 6, prn);
+					field(m, at + 6, 8, e.nav.nav.eph[satno(SYS_GPS, prn) - 1].iode);
+				}
+				field(m, 14 + 103, 2, 2);
+				field(m, 120 + 103, 2, 2);
+			}
+			kg_sbas_message(&e.nav, 123, now, m);
+		}
+		if (kg_engine_epoch(&e, b, n) && i > 240) {
+			double d[3];
+
+			for (int k = 0; k < 3; k++)
+				d[k] = e.x[k] - p[k];
+			err = fmax(err, norm(d, 3));
+			used = fmax(used, e.fix.sbas);
+		}
+	}
+	printf("orbits of GPS wrong, %-13s worst error %.1f m, %d satellites corrected\n", with ? "with SBAS:" : "without SBAS:", err, used);
+	CHECK(with ? used >= 5 : !used, "corrections not used");
+	kg_engine_free(&e);
+	kg_engine_free(&truth);
+	return err;
+}
+
 int main(int argc, char **argv)
 {
 	gtime_t t;
@@ -243,6 +319,57 @@ int main(int argc, char **argv)
 	message(argv[1], satno(SYS_GPS, 10), 10, true, t);
 	message(argv[1], satno(SYS_QZS, 199), 217, true, t);
 	message(argv[1], satno(SYS_QZS, 194), 194, false, t);
+	{
+		double pos[3] = { 45 * D2R, 13 * D2R, 0 }, p[3], az, el;
+
+		pos2ecef(pos, p);
+		el = kg_sbas_elevation(121, p, &az);    /* 5 degrees west: south-west, as every table for dishes says */
+		CHECK(el > 34 && el < 38 && az > 200 && az < 210, "SBAS 121 stands at %.0f, %.0f degrees", el, az);
+		CHECK(kg_sbas_elevation(131, p, NULL) < 0, "WAAS above Italy");
+	}
+	{                                       /* the ionosphere of SBAS: 6 m everywhere */
+		static struct kg_nav nav;
+		uint8_t m[32];
+		double pos[3] = { 45 * D2R, 9 * D2R, 0 }, azel[2] = { 1, 90 * D2R }, high = 0, low = 0;
+
+		kg_nav_init(&nav);
+		CHECK(!kg_sbas_delay(&nav, t, pos, azel, &high), "ionosphere without messages");
+		for (int band = 3; band <= 6; band++) {
+			memset(m, 0, 32);
+			field(m, 8, 6, 18); field(m, 14, 4, 4); field(m, 18, 4, band); field(m, 22, 2, 1);
+			for (int k = 0; k < 201; k++)
+				field(m, 24 + k, 1, 1);
+			kg_sbas_message(&nav, 136, t, m);
+			for (int block = 0; block < 14; block++) {
+				memset(m, 0, 32);
+				field(m, 8, 6, 26); field(m, 14, 4, band); field(m, 18, 4, block); field(m, 217, 2, 1);
+				for (int k = 0; k < 15; k++) {
+					field(m, 22 + 13 * k, 9, 48);
+					field(m, 31 + 13 * k, 4, 5);
+				}
+				kg_sbas_message(&nav, 136, t, m);
+			}
+		}
+		CHECK(kg_sbas_delay(&nav, t, pos, azel, &high) && fabs(high - 6) < 0.01, "ionosphere %.2f m instead of 6", high);
+		azel[1] = 10 * D2R;
+		CHECK(kg_sbas_delay(&nav, t, pos, azel, &low) && low > 14 && low < 18, "ionosphere at 10 degrees %.2f m", low);
+		CHECK(!kg_sbas_delay(&nav, timeadd(t, 700), pos, azel, &low), "old ionosphere used");
+		printf("ionosphere of SBAS: %.2f m above, %.2f m at 10 degrees\n", high, low);
+		kg_nav_free(&nav);
+	}
+	{
+		double a = 0, c = 0;
+
+		for (int i = 0; i < 4; i++) {
+			unsigned seed = 7 + i;
+
+			srand(seed);
+			a += sbas(argv[1], t, false);
+			srand(seed);
+			c += sbas(argv[1], t, true);
+		}
+		CHECK(c < a / 2, "SBAS does not help: %.1f m, %.1f m without", c / 4, a / 4);
+	}
 	{                                       /* garbage must not crash the engine */
 		static struct kg_engine e;
 		uint8_t b[2300];
@@ -256,6 +383,7 @@ int main(int argc, char **argv)
 			b[4] = rand() % 200;
 			kg_nav_message(&e.nav, b, rand() % 70, t);
 			kg_page(&e.nav, b, rand() % 70, &(struct kg_page){ 0 });
+			kg_sbas_message(&e.nav, 120 + rand() % 39, timeadd(t, i), b);
 		}
 		kg_engine_free(&e);
 	}

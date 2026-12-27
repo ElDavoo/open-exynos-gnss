@@ -7,7 +7,7 @@ The core (`K140`, firmware `K140_TRK_RAM_4.0.28.a2`, device `/dev/gnss_ipc`) onl
 | | Samsung's files | This project |
 |---|---|---|
 | Programs | `gpsd` 4.8 MB, `gps.default.so` 240 KB, both closed | `gps.default.so` 635 KB, open; no daemon |
-| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and **Galileo** with the open firmware |
+| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and with the open firmware **Galileo** and **SBAS** (EGNOS, WAAS, MSAS, GAGAN and all others; [not yet received on the tablet](#sbas-egnos-waas-msas-gagan-)) |
 | Forged satellites | not noticed | Galileo's signatures (**OSNMA**) are checked on the device; a satellite with a wrong one is not used |
 | Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received, without a network; or, if assisted GPS is switched on in Android, current ones from a SUPL server |
 | Position | closed | Kalman filter on top of [RTKLIB](https://github.com/rtklibexplorer/RTKLIB) |
@@ -46,11 +46,32 @@ Not tested or missing:
 - Heights can be wrong by 40 m at a window, where most satellites are on one side
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
 - QZSS (Japan and its neighbours) is written, but was never received: no such satellite can be seen from Europe. Tested are only the codes (calculated in two ways), the messages (packed and read again) and a simulated position in Tokyo
-- SBAS: no such satellite arrives where the tablet can be, see the README of the firmware
+- SBAS on the tablet itself: nothing of these satellites arrived where it was until now. The software is tested with recordings of others and by simulation, see [below](#sbas-egnos-waas-msas-gagan-)
 
 ## Devices with this chip
 
 The Exynos 7870 (`universal7870`) is in the Samsung Galaxy Tab A 10.1 2016 (SM-T580, **SM-T585**), J7 2016 (SM-J710), J7 Prime (SM-G610), A3 2017 (SM-A320), J5 2017 (SM-J530), J7 2017 / J7 Pro (SM-J730), J7 Nxt / Core (SM-J701), J6 (SM-J600), A6 2018 (SM-A600) and M10 (SM-M105). **Only the SM-T585 was tested.** The others should have the same GNSS core, if they do not use a separate GPS chip (as the SM-T580 does, from Broadcom). Reports are welcome.
+
+## SBAS: EGNOS, WAAS, MSAS, GAGAN, ...
+
+Satellites that stand still above the equator and send corrections for GPS: orbits, clocks and the ionosphere. The firmware hands over raw samples as for Galileo, the main processor does the rest (`src/sbas.c`, `geo.c`):
+
+- **All 39 codes, 120 to 158**, so every system: EGNOS, WAAS, MSAS, GAGAN, SDCM, BDSBAS, KASS, SouthPAN, ANGA and what may come. The satellites that should be above the horizon are tried first, the others now and then, because they are moved sometimes. If nothing is there, it searches less often
+- One that was found twice at the same place of its code is followed in the endless samples. Its messages go to the position, and to apps (`GnssNavigationMessage` of type SBS; NMEA: GSV with numbers 33 to 64, quality 2 in GGA when four satellites or more are corrected)
+- Fast and long term corrections, the ionosphere's grid, and the distance to the SBAS satellite itself. Four minutes every ten bring the ionosphere, which stays good for ten minutes. The corrections of clocks are only good for half a minute, so they count while the satellite is followed
+- SBAS messages have no signature, unlike Galileo's
+
+**No real one was received on the tablet yet**: seen from Italy the satellites stand in the south, 30 to 40 degrees high, and nothing of them came through its window. What was tested instead:
+
+| Tested | Result |
+|---|---|
+| A real signal: [recording of the CTTC in Barcelona](https://gnss-sdr.org/my-first-fix/) of 2013, made into samples of this receiver (`test/sbas-file.c`) | EGNOS 120 found at 39 dB-Hz, 52 of 52 messages in 55 s right |
+| Real messages: MSAS on 21 January 2011 (log of a Furuno GW-10, from RTKLIB) with the GPS orbits of that hour (`test/sbas-real.c`) | 160 messages right. Orbits and clocks change by up to 13 m, but in the distance only 0.1 to 0.7 m are left, as it has to be |
+| Simulated samples of this receiver (`test/sbas.c`) | all 39 codes found at 32 dB-Hz, none taken for its neighbour, every message right; at 27 dB-Hz 12 messages in 16 s, all right; distance within 1 to 6 m |
+| On the tablet: an artificial satellite of 36 dB-Hz, mixed into the live samples (`test/fake-sbas.h`) | found, confirmed 23 s later, followed, 87 of 87 messages right in 87 s; GPSTest shows S123. Each search takes 1.2 s of processor time, at low priority |
+| Simulated position with wrong GPS clocks that only the messages know (`make test`) | four runs: worst error 11.7, 2.5, 4.5 and 23.1 m without, 4.5, 2.9, 3.0 and 5.4 m with SBAS |
+
+If you receive one: `logcat -s kgnss` shows `SBAS: S123 34.5`, and a report is very welcome.
 
 ## Galileo's signature (OSNMA)
 

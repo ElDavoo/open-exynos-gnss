@@ -142,12 +142,12 @@ static int observations(struct kg_engine *e, gtime_t t, obsd_t *obs, struct kg_m
 /* Errors of a pseudorange, 1 sigma in m: noise, and what stays the same for a minute or so: reflections, more of them for weak
  * signals, which often arrive only as a reflection */
 static double noise(double cn0) { return 1.5 + 2.5 * pow(10, fmax(0, 30 - cn0) / 20); }
-static double echo(double cn0, double el, int sys)
+static double echo(double cn0, double el, int sys)      /* SBAS: often sent with less than the bandwidth of GPS, and its orbit is only good to some m */
 {
 	/* Much steeper than noise: behind walls a weak signal often is only the reflection, 15 to 75 m too long at 12 to 18 dB-Hz */
 	double s = 3 + 3 * pow(10, fmax(0, 32 - cn0) / 12) + 1 / sin(fmax(el, 5 * D2R));
 
-	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : sys == SYS_GAL ? 1.2 * s + 3 : s;	/* Galileo: its time is some ns beside that of GPS */
+	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : sys == SYS_GAL ? 1.2 * s + 3 : sys == SYS_SBS ? 1.5 * s + 5 : s;	/* Galileo: its time is some ns beside that of GPS */
 }
 #define ECHO_TIME 20.0
 #define WEAK 20                         /* dB-Hz */
@@ -197,7 +197,7 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 			double los[3], azel[2] = { 0, 45 * D2R }, r, ion = 0, tro = 0, vi, freq, v, sg;
 
 			res[i] = 0;
-			if (skip >> i & 1 || satexclude(obs[i].sat, var[i], svh[i], NULL) || norm(rs + 6 * i, 3) < 1e6 || (r = geodist(rs + 6 * i, x, los)) <= 0)
+			if (skip >> i & 1 || sys == SYS_SBS || satexclude(obs[i].sat, var[i], svh[i], NULL) || norm(rs + 6 * i, 3) < 1e6 || (r = geodist(rs + 6 * i, x, los)) <= 0)
 				continue;
 			freq = sat2freq(obs[i].sat, obs[i].code[0], &e->nav.nav);
 			if (near) {
@@ -471,9 +471,12 @@ static void standing(struct kg_engine *e, double dt)
 static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas **who, int n)
 {
 	double rs[6 * KG_MAXMEAS], dts[2 * KG_MAXMEAS], var[KG_MAXMEAS];
-	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0, strong = 0;
+	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0, strong = 0, corrected;
+	bool sbas[KG_MAXMEAS];
 
 	satposs(obs[0].time, obs, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
+	corrected = kg_sbas_correct(&e->nav, obs, n, e->x, rs, dts, var, sbas);
+	e->fix.sbas = 0;
 	for (int i = 0; i < n; i++)
 		strong += obs[i].SNR[0] >= WEAK;
 	for (int i = 0; i < n; i++) {
@@ -483,6 +486,8 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 
 		if (strong >= 7 && obs[i].SNR[0] < WEAK)
 			continue;                       /* only adds reflections */
+		if (sys == SYS_SBS && (!corrected || !sbas[i]))
+			continue;                       /* how far its clock is beside GPS time is only known with the corrections */
 
 		ecef2pos(e->x, pos);
 		r = geodist(rs + 6 * i, e->x, los);
@@ -498,7 +503,8 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 			continue;
 		seen++;
 		freq = sat2freq(obs[i].sat, obs[i].code[0], &e->nav.nav);
-		ionocorr(obs[i].time, &e->nav.nav, obs[i].sat, pos, azel, IONOOPT_BRDC, &ion, &vi);
+		if (!kg_sbas_delay(&e->nav, obs[i].time, pos, azel, &ion))
+			ionocorr(obs[i].time, &e->nav.nav, obs[i].sat, pos, azel, IONOOPT_BRDC, &ion, &vi);
 		tropcorr(obs[i].time, &e->nav.nav, pos, azel, TROPOPT_SAAS, &tro, &vt);
 		ion *= SQ(FREQL1 / freq);
 		{
@@ -577,6 +583,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 		if (!ok)
 			continue;
 		used++;
+		e->fix.sbas += sbas[i] && sys != SYS_SBS;
 		sure += !!(who[i]->flags & 8) && !e->slot[find_slot(e, obs[i].sat, e->prev, 0)].shift;
 		who[i]->used = true;
 	}

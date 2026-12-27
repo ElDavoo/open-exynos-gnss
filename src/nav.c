@@ -21,11 +21,14 @@ void kg_nav_init(struct kg_nav *n)
 	n->gbase = calloc(NSATGLO, sizeof(geph_t));
 	n->nav.n = n->nav.nmax = MAXSAT;
 	n->nav.ng = n->nav.ngmax = NSATGLO;
+	n->nav.seph = calloc(2 * NSATSBS, sizeof(seph_t));     /* the newest, and the one before */
+	n->nav.ns = n->nav.nsmax = 2 * NSATSBS;
 }
 void kg_nav_free(struct kg_nav *n)
 {
 	free(n->nav.eph);
 	free(n->nav.geph);
+	free(n->nav.seph);
 	free(n->base);
 	free(n->gbase);
 	memset(n, 0, sizeof(*n));
@@ -43,6 +46,8 @@ int kg_sat(const struct kg_nav *n, int num)
 		return satno(SYS_CMP, num - 138);
 	if (kg_is_qzs(num))
 		return satno(SYS_QZS, num - 18);
+	if (kg_is_sbs(num))
+		return satno(SYS_SBS, kg_sbs_prn(num));
 	return 0;
 }
 int kg_num(const struct kg_nav *n, int sat)
@@ -57,6 +62,8 @@ int kg_num(const struct kg_nav *n, int sat)
 		return prn + 138;
 	if (sys == SYS_QZS)
 		return prn + 18;
+	if (sys == SYS_SBS)
+		return kg_sbs_num(prn);
 	if (sys == SYS_GLO && n->nav.geph[prn - 1].sat)
 		return n->nav.geph[prn - 1].frq + 77;
 	return 0;
@@ -86,6 +93,8 @@ bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t)
 
 	if (!sys || n->sigma[sat - 1] >= 1000)          /* only an almanac */
 		return false;
+	if (sys == SYS_SBS)
+		return n->nav.seph[prn - MINPRNSBS].sat && fabs(timediff(n->nav.seph[prn - MINPRNSBS].t0, t)) < MAXDTOE_SBS;
 	if (sys == SYS_GLO)
 		return n->nav.geph[prn - 1].sat && fabs(timediff(n->nav.geph[prn - 1].toe, t)) < MAXDTOE_GLO;
 	return n->nav.eph[sat - 1].sat && fabs(timediff(n->nav.eph[sat - 1].toe, t)) < (sys == SYS_CMP ? MAXDTOE_CMP : sys == SYS_GAL ? MAXDTOE_GAL : MAXDTOE);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "sdr.h"
+#include "fft.h"
 #include <complex.h>
 #include <math.h>
 #include <pthread.h>
@@ -18,7 +19,6 @@
 #define SPAN 4096                       /* more than the bytes of a period, a multiple of 64 */
 #define SQ(x) ((x) * (x))
 #define NBITS 1500                      /* 30 s */
-#define NFFT 2048
 #define COH 10                          /* ms */
 #define FINE 8                          /* steps of 62.5 Hz */
 
@@ -67,7 +67,9 @@ struct kg_sdr {
 
 static float lre[256], lim[256];
 static int8_t code[33][1023];
-static float tw_c[NFFT], tw_s[NFFT];
+#define tw_c kg_fft_cos
+#define tw_s kg_fft_sin
+#define fft kg_fft
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 
 static void tables(void)
@@ -92,40 +94,7 @@ static void tables(void)
 			g2 = (g2 << 1 | ((g2 >> 1 ^ g2 >> 2 ^ g2 >> 5 ^ g2 >> 7 ^ g2 >> 8 ^ g2 >> 9) & 1)) & 0x3ff;
 		}
 	}
-	for (int i = 0; i < NFFT; i++) {
-		tw_c[i] = cos(2 * M_PI * i / NFFT);
-		tw_s[i] = -sin(2 * M_PI * i / NFFT);
-	}
-}
-
-/* Stockham FFT, NFFT points, not scaled; x and y are both used, the result is in x */
-static void fft(float *xr, float *xi, float *yr, float *yi, bool inverse)
-{
-	float *ar = inverse ? xi : xr, *ai = inverse ? xr : xi, *br = inverse ? yi : yr, *bi = inverse ? yr : yi, *t;
-
-	for (int n = NFFT, s = 1; n > 1; n /= 2, s *= 2) {
-		int m = n / 2;
-
-		for (int p = 0; p < m; p++) {
-			float c = tw_c[p * s], d = tw_s[p * s];
-			const float *restrict pr = ar + s * p, *restrict pi = ai + s * p, *restrict qr = ar + s * (p + m), *restrict qi = ai + s * (p + m);
-			float *restrict ur = br + 2 * s * p, *restrict ui = bi + 2 * s * p, *restrict vr = br + s * (2 * p + 1), *restrict vi = bi + s * (2 * p + 1);
-
-			for (int q = 0; q < s; q++) {
-				float dr = pr[q] - qr[q], di = pi[q] - qi[q];
-
-				ur[q] = pr[q] + qr[q];
-				ui[q] = pi[q] + qi[q];
-				vr[q] = dr * c - di * d;
-				vi[q] = dr * d + di * c;
-			}
-		}
-		t = ar; ar = br; br = t;
-		t = ai; ai = bi; bi = t;
-	}
-	/* 11 steps: the result is in the other pair */
-	memcpy(xr, yr, NFFT * sizeof(float));
-	memcpy(xi, yi, NFFT * sizeof(float));
+	kg_fft_init();
 }
 
 struct kg_sdr *kg_sdr_new(void)

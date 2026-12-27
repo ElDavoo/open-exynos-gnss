@@ -2,6 +2,9 @@
 #include "follow.h"
 #include "galnav.h"
 #include "kgnss.h"
+#include "sbas.h"
+#include <math.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +19,7 @@ enum { HEAD = 0xff000, RING = 0x100000, BLOCKS = 1024, SIZE = 1 << 24, LATE = 2,
 struct load { uint32_t size, offset; uint64_t data; };
 #define IOC_LOAD _IO('K', 1)
 #define IOC_READ _IO('K', 4)
-struct entry { int prn; int64_t ms; uint8_t bits[29]; };
+struct entry { int prn; int64_t ms; uint8_t bits[32]; };
 struct kg_follow {
 	pthread_t thread;
 	pthread_mutex_t lock;           /* sat[], new[], page[] */
@@ -27,6 +30,9 @@ struct kg_follow {
 	uint64_t end, first;            /* bytes so far; the core's clock at the first one */
 	struct kg_galnav sat[KG_FOLLOW], new[KG_FOLLOW];
 	double cn0[KG_FOLLOW];
+	struct kg_sbasnav geo[KG_GEOS];
+	struct { int prn; double tick, freq; } newgeo[KG_GEOS];
+	struct kg_geo now[KG_GEOS];
 	struct entry page[PAGES];
 	unsigned in, out;
 	double cpu, began;
@@ -50,9 +56,8 @@ void kg_follow_clear(int fd)
 
 	shared(fd, IOC_LOAD, HEAD, none, sizeof(none));
 }
-static void page(void *arg, int prn, int64_t ms, const uint8_t bits[29])
+static void put(struct kg_follow *f, int prn, int64_t ms, const uint8_t *bits, size_t n)
 {
-	struct kg_follow *f = arg;
 	struct entry *e;
 
 	pthread_mutex_lock(&f->lock);
@@ -60,17 +65,31 @@ static void page(void *arg, int prn, int64_t ms, const uint8_t bits[29])
 	if (f->in - f->out < PAGES) {
 		e->prn = prn;
 		e->ms = ms;
-		memcpy(e->bits, bits, 29);
+		memset(e->bits, 0, sizeof(e->bits));
+		memcpy(e->bits, bits, n);
 		f->in++;
 	}
 	pthread_mutex_unlock(&f->lock);
 }
+static void page(void *arg, int prn, int64_t ms, const uint8_t bits[29]) { put(arg, prn, ms, bits, 29); }
+static void geo_message(void *arg, int prn, double tick, const uint8_t bits[32])
+{
+	struct kg_follow *f = arg;
+
+	put(f, prn, (int64_t)f->first + (int64_t)floor(tick + 0.5), bits, 32);
+}
+void (*kg_follow_spoil)(void *arg, uint8_t *ring, uint64_t mask, uint64_t from, uint64_t to, uint64_t first);
+void *kg_follow_spoil_arg;
 static void *run(void *arg)
 {
 	struct kg_follow *f = arg;
 	uint32_t h[9] = { 0 }, at = 0;
 	double t0 = seconds(CLOCK_BOOTTIME);
 	bool behind;
+	/* for research: KG_SAMPLES=FILE and KG_SAMPLES_MB (4.1 MB per second) keep the raw samples. Only the command line sets them */
+	const char *file = getenv("KG_SAMPLES"), *mb = getenv("KG_SAMPLES_MB");
+	int64_t room = (mb ? atoll(mb) : 250) << 20;
+	int save = file ? open(file, O_WRONLY | O_CREAT | O_TRUNC, 0600) : -1;
 
 	setpriority(PRIO_PROCESS, 0, -4);       /* the ring of the core lasts a quarter of a second */
 	while (!f->stop) {
@@ -93,6 +112,10 @@ static void *run(void *arg)
 				k = (SIZE - to) / 1024;
 			if (!shared(f->fd, IOC_READ, RING + a * 1024, f->ring + to, k * 1024))
 				goto out;
+			if (save >= 0 && (room -= k * 1024) >= 0 && write(save, f->ring + to, k * 1024) != (ssize_t)k * 1024)
+				room = -1;
+			if (kg_follow_spoil)
+				kg_follow_spoil(kg_follow_spoil_arg, f->ring, SIZE - 1, f->end, f->end + k * 1024, f->first);
 			at += k;
 			__atomic_store_n(&f->end, f->end + k * 1024, __ATOMIC_RELEASE);
 		}
@@ -101,6 +124,13 @@ static void *run(void *arg)
 			if (f->new[i].prn) {
 				f->sat[i] = f->new[i];
 				f->new[i].prn = 0;
+			}
+		for (int i = 0; i < KG_GEOS; i++)
+			if (f->newgeo[i].prn) {
+				f->geo[i].message = geo_message;
+				f->geo[i].arg = f;
+				kg_sbasnav_start(&f->geo[i], f->newgeo[i].prn, f->newgeo[i].tick, f->newgeo[i].freq);
+				f->newgeo[i].prn = 0;
 			}
 		pthread_mutex_unlock(&f->lock);
 		behind = false;
@@ -123,11 +153,47 @@ static void *run(void *arg)
 				s->prn = 0;
 			f->cn0[i] = s->cn0;
 		}
+		for (int i = 0; i < KG_GEOS; i++) {
+			struct kg_sbasnav *s = &f->geo[i];
+			struct kg_geo g = { 0 };
+			uint64_t to = f->end;
+
+			if (!s->prn)
+				continue;
+			if (4.0 * (double)to - s->at > BITE) {
+				to = (uint64_t)((s->at + BITE) / 4);
+				behind = true;
+			}
+			if (4.0 * (double)f->end - s->at > 4.0 * (SIZE - (1 << 20)))
+				s->lost = true;
+			else
+				kg_sbasnav_feed(s, f->ring, SIZE - 1, to);
+			if (s->lost) {
+				s->prn = 0;
+			} else if (s->locked) {
+				double at = kg_sbasnav_place(s);
+
+				g.prn = s->prn;
+				g.clock = f->first + (uint64_t)floor(at);
+				g.part = at - floor(at);
+				g.freq = s->freq;
+				g.cn0 = s->cn0;
+				if (s->epoch > 0) {
+					g.epoch = f->first + (uint64_t)floor(s->epoch + 0.5);
+					g.ms = s->n - s->epoch_n;
+				}
+			}
+			pthread_mutex_lock(&f->lock);
+			f->now[i] = g;
+			pthread_mutex_unlock(&f->lock);
+		}
 		f->cpu = seconds(CLOCK_THREAD_CPUTIME_ID);
 		if (!behind)
 			usleep(30000);
 	}
 out:
+	if (save >= 0)
+		close(save);
 	if (!f->stop)
 		f->lost = true;
 	return NULL;
@@ -164,6 +230,9 @@ bool kg_follow_has(const struct kg_follow *f, int prn)
 	for (int i = 0; i < KG_FOLLOW; i++)
 		if (f->sat[i].prn == prn)
 			return true;
+	for (int i = 0; i < KG_GEOS; i++)
+		if (f->geo[i].prn == prn || f->newgeo[i].prn == prn)
+			return true;
 	return false;
 }
 bool kg_follow_lost(const struct kg_follow *f) { return f->lost; }
@@ -196,7 +265,32 @@ void kg_follow_add(struct kg_follow *f, int prn, uint64_t clock, double part, do
 	}
 	pthread_mutex_unlock(&f->lock);
 }
-bool kg_follow_page(struct kg_follow *f, int *prn, int64_t *ms, uint8_t bits[29])
+void kg_follow_geo(struct kg_follow *f, int prn, uint64_t clock, double part, double freq)
+{
+	if (clock < f->first || kg_follow_has(f, prn))
+		return;
+	pthread_mutex_lock(&f->lock);
+	for (int i = 0; i < KG_GEOS; i++)
+		if (!f->geo[i].prn && !f->newgeo[i].prn) {
+			f->newgeo[i].tick = (double)(clock - f->first) + part;
+			f->newgeo[i].freq = freq;
+			f->newgeo[i].prn = prn;
+			break;
+		}
+	pthread_mutex_unlock(&f->lock);
+}
+int kg_follow_geos(struct kg_follow *f, struct kg_geo out[KG_GEOS])
+{
+	int n = 0;
+
+	pthread_mutex_lock(&f->lock);
+	for (int i = 0; i < KG_GEOS; i++)
+		if (f->now[i].prn)
+			out[n++] = f->now[i];
+	pthread_mutex_unlock(&f->lock);
+	return n;
+}
+bool kg_follow_page(struct kg_follow *f, int *prn, int64_t *ms, uint8_t bits[32])
 {
 	bool r;
 
@@ -207,7 +301,7 @@ bool kg_follow_page(struct kg_follow *f, int *prn, int64_t *ms, uint8_t bits[29]
 
 		*prn = e->prn;
 		*ms = e->ms;
-		memcpy(bits, e->bits, 29);
+		memcpy(bits, e->bits, 32);
 	}
 	pthread_mutex_unlock(&f->lock);
 	return r;
@@ -220,5 +314,8 @@ int kg_follow_text(struct kg_follow *f, char *b, size_t n)
 	for (int i = 0; i < KG_FOLLOW && o < (int)n - 40; i++)
 		if (f->sat[i].prn)
 			o += snprintf(b + o, n - o, " E%02d %.1f dB-Hz %u+%u pages", f->sat[i].prn, f->cn0[i], f->sat[i].pages, f->sat[i].bad);
+	for (int i = 0; i < KG_GEOS && o < (int)n - 50; i++)
+		if (f->geo[i].prn)
+			o += snprintf(b + o, n - o, " S%d %.1f dB-Hz %u+%u messages", f->geo[i].prn, f->geo[i].cn0, f->geo[i].good, f->geo[i].bad);
 	return o;
 }

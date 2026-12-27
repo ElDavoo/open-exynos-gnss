@@ -38,17 +38,23 @@ struct kg_nav {
 	bool pole;                      /* kg_pole is known */
 	int glo_slot[14];               /* satellite of a frequency channel, 0 = unknown */
 	unsigned good, bad;
+	int sbas;                       /* the satellite whose corrections are in nav; 0: none */
+	gtime_t sbas_heard;
 };
 /*
- * Numbers of satellites in here: GPS 1-32, GLONASS 70-83 (its channel + 77), Galileo 84-119 (gal.c, the core does not know them), SBAS 120-138, BeiDou 139-201, QZSS 211-220 (193-202 + 18). Those are the numbers of the
+ * Numbers of satellites in here: GPS 1-32, GLONASS 70-83 (its channel + 77), Galileo 84-119 (gal.c, the core does not know them), SBAS 120-138 and 221-240 (sbas.c, neither), BeiDou 139-201, QZSS 211-220 (193-202 + 18). Those are the numbers of the
  * open firmware. The vendor's knows BeiDou only up to 175, and QZSS as 193 and 194
  */
+/* SBAS: 120-138, and 221-240 for the codes 139-158 */
+static inline bool kg_is_sbs(int num) { return (num >= 120 && num <= 138) || (num >= 221 && num <= 240); }
+static inline int kg_sbs_prn(int num) { return num > 138 ? num - 82 : num; }
+static inline int kg_sbs_num(int prn) { return prn > 138 ? prn + 82 : prn; }
 static inline bool kg_is_glo(int num) { return num >= 70 && num <= 83; }
 static inline bool kg_is_gal(int num) { return num >= 84 && num <= 119; }
 static inline bool kg_is_bds(int num) { return num >= 139 && num <= 201; }
 static inline bool kg_is_qzs(int num) { return num >= 211 && num <= 220; }
 static inline int kg_from_core(const struct kg_nav *n, int num) { return !n->ours && num >= 193 && num <= 202 ? num + 18 : num; }
-static inline int kg_to_core(const struct kg_nav *n, int num) { return kg_is_gal(num) ? 0 : n->ours || num <= 175 ? num : num == 211 || num == 212 ? num - 18 : 0; }      /* 0: it does not know it */
+static inline int kg_to_core(const struct kg_nav *n, int num) { return kg_is_gal(num) || kg_is_sbs(num) ? 0 : n->ours || num <= 175 ? num : num == 211 || num == 212 ? num - 18 : 0; }      /* 0: it does not know it */
 /* What the core adds to the frequency of the other systems, Hz. Measured with the tablet at rest: GPS shows 0 then. BeiDou is received at another place of the spectrum */
 static inline double kg_offset(const struct kg_nav *n, int sys)
 {
@@ -79,6 +85,14 @@ int kg_sat(const struct kg_nav *n, int num);            /* number of the core ->
 int kg_num(const struct kg_nav *n, int sat);            /* RTKLIB -> number of the core */
 /* two satellites share a GLONASS channel, on opposite sides of the Earth: find the visible one */
 void kg_glo_slots(struct kg_nav *n, gtime_t t, const double *pos);
+/* A message of an SBAS satellite (250 bits with a right checksum), sent at GPS time t. True if it was used */
+bool kg_sbas_message(struct kg_nav *n, int prn, gtime_t t, const uint8_t bits[32]);
+/*
+ * Corrections of SBAS for the satellites of an epoch at x: moves rs and dts, sets var and ok[i] where there are any. The clocks of SBAS run beside GPS time by some m: what all have in common is
+ * taken out, so that satellites with and without corrections fit together. Returns how many, 0: nothing was changed
+ */
+int kg_sbas_correct(const struct kg_nav *n, const obsd_t *obs, int num, const double *x, double *rs, double *dts, double *var, bool *ok);
+bool kg_sbas_delay(const struct kg_nav *n, gtime_t t, const double *pos, const double *azel, double *ion);       /* of the ionosphere at L1, m */
 bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t);      /* is there a usable orbit? */
 
 /* ---- position (engine.c) ---- */
@@ -103,6 +117,7 @@ struct kg_fix {
 	double hacc, vacc, sacc;        /* 68 % */
 	double drift;                   /* clock error, relative */
 	int used;
+	int sbas;                       /* so many with corrections of SBAS */
 };
 enum { X_P, X_V = 3, X_B = 6, X_D, X_G, X_C, X_M, KG_SLOTS = 32, KG_NX = X_M + KG_SLOTS };
 /* what the filter remembers of a satellite; its error by echoes is the state X_M + slot */

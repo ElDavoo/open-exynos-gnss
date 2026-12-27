@@ -4,6 +4,7 @@
 #include "kgnss.h"
 #include "follow.h"
 #include "osnma.h"
+#include "sbas.h"
 #include <pthread.h>
 #include <stdio.h>
 
@@ -19,8 +20,19 @@ struct kg_galileo {
 	struct kg_follow *follow;       /* the samples come from there */
 	uint8_t found[16 + 116 * 36];   /* the result, as in a 0x49 message */
 	bool fresh;
+	/* SBAS: some of the satellites in each job, those that were found every time. Seen twice at the same place of the code: 'sure' */
+	struct { double seen, cn0, part, freq; uint64_t clock; bool sure, fresh; } geo[SBAS_N];
+	struct kg_geo_search {
+		uint8_t *raw;
+		uint64_t end, first;
+		double time, cpu, freq[4];
+		int state, n, prn[4], steps[4];
+		unsigned turn, likely, other, rounds, searches;
+		bool found[4];
+		struct kg_sbas_hit hit[4];
+	} search;
 	unsigned jobs, lost;
-	char text[200];                 /* about the last job, for people */
+	char text[300];                 /* about the last job, for people */
 };
 /* what is known about the signature of a satellite's orbit */
 struct kg_trust { double good, wrong; int bits, bad; };        /* CLOCK_BOOTTIME of the last right one and of the last wrong one; bits checked; wrong ones since the last right one */
@@ -32,6 +44,7 @@ struct kg_session {
 	bool sign;                      /* wanted */
 	bool late;                      /* the time of the satellites is not that of the system */
 	int forge;                      /* for tests: this Galileo satellite sends wrong orbits; 99: all */
+	double geo_read;                /* CLOCK_BOOTTIME: when the last SBAS satellite was read for a while */
 	double told, checking, checked; /* CLOCK_BOOTTIME: the last report; when this check began, 0: none; when the last one ended */
 	bool (*reading)(void *);        /* does an app want the messages? Then without a pause. May be NULL */
 	struct kg_engine eng;
