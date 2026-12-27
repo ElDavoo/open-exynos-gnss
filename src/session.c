@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* Runs the core through /dev/gnss_ipc: start, search lists, measurements. See PROTOCOL.md */
 #include "session.h"
+#include "gal.h"
+#include "supl.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -9,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -87,11 +90,13 @@ bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n)
 	return send_message(s, mid, d, n);
 }
 
+static void raw_stop(struct kg_session *s);
 bool kg_session_start(struct kg_session *s)
 {
 	struct load l = { s->fwlen, 0, (uintptr_t)s->fw };
 	uint32_t id = 0;
 
+	raw_stop(s);
 	s->ready = s->rough = s->again = false;
 	s->ps.len = s->ps.done = 0;
 	s->seq = 0;
@@ -134,8 +139,10 @@ bool kg_session_start(struct kg_session *s)
 	return send_message(s, 0x2b, "\3\0\0\0\1\0\1", 7);
 }
 
+static void raw_stop(struct kg_session *s);
 void kg_session_stop(struct kg_session *s)
 {
+	raw_stop(s);
 	if (s->fd >= 0) {
 		double t = kg_boottime();
 
@@ -150,6 +157,179 @@ void kg_session_stop(struct kg_session *s)
 	}
 	s->fd = -1;
 	s->ready = false;
+}
+
+/* ---- Galileo ---- */
+#define IOC_READ _IO('K', 4)
+enum { RAW_HEAD = 0xff000, RAW_RING = 0x100000, RAW_BLOCKS = 1024, RAW_WANT = 4900, RAW_TENTHS = 10, RAW_SIZE = 1 << 23 };
+#define RAW_LATE 2                      /* tick: against the core's own measurements of GPS satellites (sdr/late.py of the firmware) */
+
+static bool shared_read(int fd, uint32_t at, void *to, uint32_t n)
+{
+	struct load l = { n, at, (uintptr_t)to };
+
+	return !ioctl(fd, IOC_READ, &l);
+}
+static double cpu_time(void)
+{
+	struct timespec t;
+
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+	return t.tv_sec + t.tv_nsec * 1e-9;
+}
+static void raw_job(struct kg_galileo *r)
+{
+	uint32_t h[8] = { 0 }, at = 0;
+	double t0 = kg_boottime(), c0 = cpu_time();
+	uint64_t seen, first;
+
+	r->text[0] = 0;
+	/* the firmware reads its messages once per second */
+	while (!shared_read(r->fd, RAW_HEAD, h, sizeof(h)) || h[0] != 0x57415247 || h[7] != RAW_WANT) {
+		if (r->stop || kg_boottime() - t0 > 2.5) {
+			snprintf(r->text, sizeof(r->text), "no raw samples");
+			return;
+		}
+		usleep(20000);
+	}
+	while (at < RAW_WANT) {
+		if (r->stop || kg_boottime() - t0 > 6 || !shared_read(r->fd, RAW_HEAD, h, sizeof(h)) || h[0] != 0x57415247 || h[3] || h[1] - at > RAW_BLOCKS - 16) {
+			r->lost++;
+			snprintf(r->text, sizeof(r->text), "raw samples lost: %u of %u, %u behind", at, h[1], h[2]);
+			return;
+		}
+		while (at != h[1]) {
+			uint32_t f = at % RAW_BLOCKS, k = h[1] - at < RAW_BLOCKS - f ? h[1] - at : RAW_BLOCKS - f;
+
+			if (!shared_read(r->fd, RAW_RING + f * 1024, r->ring + at * 1024, k * 1024))
+				return;
+			at += k;
+		}
+		usleep(40000);
+	}
+	/* A block begins at a multiple of 2048 ticks of the core's clock; the change was seen near that */
+	seen = (h[4] | (uint64_t)h[5] << 32) >> 7;
+	first = (seen + 1024) / 2048 * 2048 + RAW_LATE;
+	if (getenv("KG_RAW")) {                          /* research: sdr/late.py in the repository of the firmware */
+		char name[300];
+		FILE *f;
+
+		snprintf(name, sizeof(name), "%s.%u", getenv("KG_RAW"), r->jobs);
+		f = fopen(name, "wb");
+		if (f) {
+			fprintf(f, "%llu %llu", (unsigned long long)first, (unsigned long long)r->eng.clock);
+			for (int i = 0; i < r->eng.nmeas; i++)
+				fprintf(f, " %d,%.9f,%.3f,%.1f", r->eng.meas[i].num, r->eng.meas[i].trx, r->eng.meas[i].freq, r->eng.meas[i].cn0);
+			fprintf(f, "\n");
+			fwrite(r->ring, 1, RAW_WANT * 1024, f);
+			fclose(f);
+		}
+	}
+	memset(r->found, 0, sizeof(r->found));
+	{
+		int n = kg_gal_measure(&r->eng, r->ring, RAW_SIZE - 1, RAW_WANT * 1024, RAW_TENTHS, first, r->found, sizeof(r->found)), o;
+
+		r->took = cpu_time() - c0;
+		o = snprintf(r->text, sizeof(r->text), "Galileo: %d in %.2f s (%d):", n, r->took, (int)((seen + 1024) % 2048) - 1024);
+		for (int i = 1; i <= 36 && o < (int)sizeof(r->text) - 30; i++) {
+			double cn0, z = kg_gal_strength(i, &cn0);
+
+			if (z > 5)
+				o += snprintf(r->text + o, sizeof(r->text) - o, " E%02d %.0f", i, cn0);
+		}
+		r->fresh = n > 0;
+	}
+	r->jobs++;
+}
+static void *raw_thread(void *arg)
+{
+	struct kg_galileo *r = arg;
+
+	setpriority(PRIO_PROCESS, 0, 10);       /* on Linux only this thread */
+
+	while (!r->stop) {
+		if (__atomic_load_n(&r->busy, __ATOMIC_ACQUIRE)) {
+			raw_job(r);
+			__atomic_store_n(&r->busy, false, __ATOMIC_RELEASE);
+		}
+		usleep(50000);
+	}
+	return NULL;
+}
+void kg_session_galileo(struct kg_session *s, double every) { s->raw.every = every; }
+static void raw_stop(struct kg_session *s)
+{
+	struct kg_galileo *r = &s->raw;
+
+	if (!r->running)
+		return;
+	r->stop = true;
+	pthread_join(r->thread, NULL);
+	kg_nav_free(&r->eng.nav);
+	free(r->ring);
+	r->ring = NULL;
+	r->running = r->busy = r->fresh = false;
+}
+/* after each epoch: takes over what the thread has found, for the next one, and gives it a new job */
+static void raw_epoch(struct kg_session *s)
+{
+	struct kg_galileo *r = &s->raw;
+	double now = kg_boottime();
+	struct kg_nav nav;
+
+	if (!r->every || !s->ours || !s->eng.run || !s->eng.verified || __atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || now - r->asked < (r->every > 0 ? r->every : s->eng.fix.hacc > 12 ? 5 : 30))
+		return;
+	if (r->text[0])
+		say(s, "%s", r->text);
+	if (!r->running) {
+		r->ring = malloc(RAW_SIZE);
+		if (!r->ring)
+			return;
+		kg_nav_init(&r->eng.nav);
+		kg_gal_reset();
+		r->fd = s->fd;
+		r->stop = r->busy = false;
+		if (pthread_create(&r->thread, NULL, raw_thread, r)) {
+			kg_nav_free(&r->eng.nav);
+			free(r->ring);
+			return;
+		}
+		r->running = true;
+	}
+	/* a copy of the engine with orbits of its own */
+	nav = r->eng.nav;
+	r->eng = s->eng;
+	memcpy(nav.nav.eph, s->eng.nav.nav.eph, MAXSAT * sizeof(eph_t));
+	memcpy(nav.sigma, s->eng.nav.sigma, sizeof(nav.sigma));
+	r->eng.nav = nav;
+	r->asked = now;
+	{
+		uint8_t m[8] = { 8, 0, 0, 0, RAW_WANT & 0xff, RAW_WANT >> 8 };
+		uint32_t none[8] = { 0 };
+		struct load clear = { sizeof(none), RAW_HEAD, (uintptr_t)none };        /* or the thread would take the old ones */
+
+		ioctl(s->fd, IOC_LOAD, &clear);
+		if (send_message(s, 0x55, m, sizeof(m)))
+			__atomic_store_n(&r->busy, true, __ATOMIC_RELEASE);
+	}
+}
+/* the records of the thread behind those of the core; d has room for all. Returns the new length */
+static size_t raw_add(struct kg_session *s, uint8_t *d, size_t len)
+{
+	struct kg_galileo *r = &s->raw;
+
+	if (__atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || !r->fresh)
+		return len;
+	r->fresh = false;
+	if (len < 16u + 116u * d[12]) {                 /* zeros at the end are not sent */
+		memset(d + len, 0, 16 + 116u * d[12] - len);
+		len = 16 + 116u * d[12];
+	}
+	for (int i = 0; i < r->found[12] && d[12] < KG_MAXMEAS; i++, len += 116) {
+		memcpy(d + 16 + 116 * d[12], r->found + 16 + 116 * i, 116);
+		d[12]++;
+	}
+	return len;
 }
 
 static uint64_t clock_now(const struct kg_session *s)
@@ -275,7 +455,17 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 		}
 		if (!s->rough)
 			rough_time(s);
-		kg_engine_epoch(&s->eng, m->data, m->len);
+		if (s->raw.fresh) {
+			static uint8_t d[0x2000];
+			size_t len = m->len < 0x15d4 ? m->len : 0x15d4;
+
+			memcpy(d, m->data, len);
+			len = raw_add(s, d, len);
+			kg_engine_epoch(&s->eng, d, len);
+		} else {
+			kg_engine_epoch(&s->eng, m->data, m->len);
+		}
+		raw_epoch(s);
 		if (ran && !s->eng.run) {
 			/* the core has taken over our wrong time and marks it as confirmed: only a restart cleans that */
 			say(s, "the position does not fit any more, starting again");
@@ -365,7 +555,7 @@ bool kg_orbits_save(const struct kg_nav *n, const char *path)
 	if (!f)
 		return false;
 	o.rnxver = 304;
-	o.navsys = SYS_GPS | SYS_GLO | SYS_CMP | SYS_QZS;
+	o.navsys = SYS_GPS | SYS_GLO | SYS_GAL | SYS_CMP | SYS_QZS;
 	strcpy(o.prog, "kgnss");
 	outrnxnavh(f, &o, &n->nav);
 	for (int i = 0; i < n->nav.n; i++)
@@ -425,21 +615,37 @@ static int almanac_load(struct kg_nav *n, FILE *f, gtime_t now)
 	}
 	return used;
 }
-int kg_orbits_merge(struct kg_nav *n, const eph_t *eph, int count, const double *ion, gtime_t now)
+int kg_orbits_merge(struct kg_nav *n, const struct kg_orbits *new, gtime_t now)
 {
 	int used = 0;
 
-	for (int i = 0; i < count; i++) {
-		eph_t *o = &n->nav.eph[eph[i].sat - 1];
+	for (int i = 0; i < new->n; i++) {
+		const eph_t *e = &new->eph[i];
+		eph_t *o = &n->nav.eph[e->sat - 1];
 
-		if (fabs(timediff(eph[i].toe, now)) > 86400 || (o->sat && !n->sigma[eph[i].sat - 1] && timediff(o->toe, eph[i].toe) >= 0))
+		if (fabs(timediff(e->toe, now)) > 86400 || (o->sat && !n->sigma[e->sat - 1] && timediff(o->toe, e->toe) >= 0))
 			continue;               /* what the satellite itself has sent, and is as new, stays */
-		*o = eph[i];
+		*o = *e;
 		kg_orbit_new(n, o->sat);
 		used++;
 	}
-	if (norm(ion, 8) > 0)
-		memcpy(n->nav.ion_gps, ion, sizeof(n->nav.ion_gps));
+	for (int i = 0; i < NSATGLO; i++) {
+		const geph_t *g = &new->geph[i];
+		geph_t *o = &n->nav.geph[i];
+
+		if (!g->sat || fabs(timediff(g->toe, now)) > 7200 || (o->sat && timediff(o->toe, g->toe) >= 0) || (g->frq == KG_NOFRQ && !o->sat))
+			continue;
+		{
+			int frq = g->frq == KG_NOFRQ ? o->frq : g->frq;
+
+			*o = *g;
+			o->frq = frq;
+			kg_orbit_new(n, o->sat);
+		}
+		used++;
+	}
+	if (norm(new->ion, 8) > 0)
+		memcpy(n->nav.ion_gps, new->ion, sizeof(n->nav.ion_gps));
 	return used;
 }
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
@@ -468,7 +674,7 @@ int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now)
 		int sys = satsys(all->eph[i].sat, NULL);
 		eph_t *o = &n->nav.eph[all->eph[i].sat - 1];
 
-		if ((sys & (SYS_GPS | SYS_CMP | SYS_QZS)) && fabs(timediff(all->eph[i].toe, now)) < 14 * 86400 && /* old ones are the start for predict.c */
+		if ((sys & (SYS_GPS | SYS_CMP | SYS_QZS) || (sys == SYS_GAL && all->eph[i].code & 1 << 9 && timediff(all->eph[i].toe, now) < 0)) && fabs(timediff(all->eph[i].toe, now)) < 14 * 86400 && /* old ones are the start for predict.c */
 		    (!o->sat || fabs(timediff(all->eph[i].toe, now)) < fabs(timediff(o->toe, now)))) {
 			used += !o->sat;
 			*o = all->eph[i];

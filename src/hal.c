@@ -140,6 +140,7 @@ static void constellation(int num, int sat, uint8_t *system, int16_t *svid)
 	else if (kg_is_glo(num)) { *system = GNSS_CONSTELLATION_GLONASS; *svid = sys == SYS_GLO ? prn : num - 77 + 100; }
 	else if (kg_is_qzs(num)) { *system = GNSS_CONSTELLATION_QZSS; *svid = num - 18; }
 	else if (kg_is_bds(num)) { *system = GNSS_CONSTELLATION_BEIDOU; *svid = num - 138; }
+	else if (kg_is_gal(num)) { *system = GNSS_CONSTELLATION_GALILEO; *svid = num - 83; }
 	else { *system = GNSS_CONSTELLATION_SBAS; *svid = num; }
 }
 /* a subframe or string of a navigation message, for apps */
@@ -220,6 +221,20 @@ static void epoch(void *a, struct kg_session *k)
 		if (m->used)
 			o->flags |= GNSS_SV_FLAGS_USED_IN_FIX;
 	}
+	/* Galileo is measured every 5 or 30 s, and stays in the list until the next time */
+	{
+		static GnssSvInfo gal[36];
+		static double seen[36];
+
+		for (int i = 0; i < sv.num_svs; i++)
+			if (sv.gnss_sv_list[i].constellation == GNSS_CONSTELLATION_GALILEO) {
+				gal[sv.gnss_sv_list[i].svid - 1] = sv.gnss_sv_list[i];
+				seen[sv.gnss_sv_list[i].svid - 1] = t;
+			}
+		for (int i = 0; i < 36 && sv.num_svs < GNSS_MAX_SVS; i++)
+			if (seen[i] && seen[i] < t && t - seen[i] < 35)
+				sv.gnss_sv_list[sv.num_svs++] = gal[i];
+	}
 	if (g.cb->gnss_sv_status_cb)
 		g.cb->gnss_sv_status_cb(&sv);
 	gnss_measurement_callback raw = g.raw;
@@ -276,14 +291,14 @@ static int good_orbits(void)
 static struct {
 	bool running, ready;            /* under g.lock */
 	gtime_t now;
-	eph_t eph[MAXPRNGPS];
-	double ion[8], next;
+	struct kg_orbits o;
+	double next;
 	int n, fails;
 	char why[80];
 } supl;
 static void *supl_thread(void *arg)
 {
-	int n = kg_supl(SUPL_SERVER, supl.now, supl.eph, supl.ion, supl.why, sizeof(supl.why));
+	int n = kg_supl(SUPL_SERVER, supl.now, &supl.o, supl.why, sizeof(supl.why));
 
 	(void)arg;
 	pthread_mutex_lock(&g.lock);
@@ -294,17 +309,21 @@ static void *supl_thread(void *arg)
 	wake();
 	return NULL;
 }
-static int fresh_orbits(void)           /* of GPS, neither calculated forward nor about to end */
+static bool fresh_orbits(void)          /* of GPS, neither calculated forward nor about to end; Galileo only comes this way, GLONASS faster than from the sky */
 {
 	gtime_t t = now(NULL);
-	int n = 0;
+	int n = 0, gal = 0, glo = 0;
 
+	for (int i = 0; t.time && i < 36; i++)
+		gal += kg_orbit(&s.eng.nav, satno(SYS_GAL, i + 1), timeadd(t, 1800));
 	for (int i = 0; t.time && i < MAXPRNGPS; i++) {
 		const eph_t *e = &s.eng.nav.nav.eph[satno(SYS_GPS, i + 1) - 1];
 
 		n += e->sat && !s.eng.nav.sigma[e->sat - 1] && fabs(timediff(e->toe, t)) < 7200;
 	}
-	return n;
+	for (int i = 0; i < NSATGLO; i++)
+		glo += s.eng.nav.gbase[i].sat && fabs(timediff(s.eng.nav.gbase[i].toe, t)) < 6 * 3600;
+	return n >= 24 && gal >= 16 && glo >= 16;
 }
 static void supl_step(bool wanted)
 {
@@ -318,14 +337,14 @@ static void supl_step(bool wanted)
 	busy = supl.running;
 	pthread_mutex_unlock(&g.lock);
 	if (ready && supl.n > 0) {
-		LOG("SUPL: %d orbits, %d of them new", supl.n, kg_orbits_merge(&s.eng.nav, supl.eph, supl.n, supl.ion, now(NULL)));
+		LOG("SUPL: %d orbits, %d of them new", supl.n, kg_orbits_merge(&s.eng.nav, &supl.o, now(NULL)));
 		supl.fails = 0;
 		supl.next = kg_boottime() + SUPL_AGAIN;
 	} else if (ready) {
 		LOG("SUPL: %s", supl.why);
 		supl.next = kg_boottime() + (supl.fails++ < 3 ? 30 : 900);
 	}
-	if (busy || !wanted || !g.assisted || kg_boottime() < supl.next || !now(NULL).time || fresh_orbits() >= 24)
+	if (busy || !wanted || !g.assisted || kg_boottime() < supl.next || !now(NULL).time || fresh_orbits())
 		return;
 	supl.now = now(NULL);
 	supl.running = true;
@@ -383,6 +402,7 @@ static void run(void *arg)
 	s.now = now;
 	s.epoch = epoch;
 	s.page = page;
+	kg_session_galileo(&s, -1);
 	for (size_t i = 0; !s.fw && i < sizeof(firmware) / sizeof(*firmware); i++)
 		if (kg_session_firmware(&s, firmware[i]))
 			LOG("firmware %s, %zu bytes", firmware[i], s.fwlen);

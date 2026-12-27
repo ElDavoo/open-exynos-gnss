@@ -37,6 +37,8 @@ int kg_sat(const struct kg_nav *n, int num)
 		return satno(SYS_GPS, num);
 	if (num >= 70 && num <= 83)
 		return n->glo_slot[num - 70] ? satno(SYS_GLO, n->glo_slot[num - 70]) : 0;
+	if (kg_is_gal(num))
+		return satno(SYS_GAL, num - 83);
 	if (kg_is_bds(num))
 		return satno(SYS_CMP, num - 138);
 	if (kg_is_qzs(num))
@@ -49,6 +51,8 @@ int kg_num(const struct kg_nav *n, int sat)
 
 	if (sys == SYS_GPS)
 		return prn;
+	if (sys == SYS_GAL)
+		return prn + 83;
 	if (sys == SYS_CMP)
 		return prn + 138;
 	if (sys == SYS_QZS)
@@ -84,7 +88,7 @@ bool kg_orbit(const struct kg_nav *n, int sat, gtime_t t)
 		return false;
 	if (sys == SYS_GLO)
 		return n->nav.geph[prn - 1].sat && fabs(timediff(n->nav.geph[prn - 1].toe, t)) < MAXDTOE_GLO;
-	return n->nav.eph[sat - 1].sat && fabs(timediff(n->nav.eph[sat - 1].toe, t)) < (sys == SYS_CMP ? MAXDTOE_CMP : MAXDTOE);
+	return n->nav.eph[sat - 1].sat && fabs(timediff(n->nav.eph[sat - 1].toe, t)) < (sys == SYS_CMP ? MAXDTOE_CMP : sys == SYS_GAL ? MAXDTOE_GAL : MAXDTOE);
 }
 
 static bool collect(struct kg_words *s, const uint32_t *w, unsigned ok)

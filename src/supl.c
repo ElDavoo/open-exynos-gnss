@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * A small SUPL 1.0 client (OMA-TS-ULP-V1_0, with RRLP, 3GPP TS 44.031) that only wants the orbits of the GPS satellites.
+ * A small SUPL 2.0 client (OMA-TS-ULP-V2_0, with LPP, 3GPP TS 37.355) that only wants the orbits of the satellites: GPS, Galileo, GLONASS and BeiDou in one answer of 8 KB.
  *
  * Privacy: the usual clients send the mobile phone cell and the number of the SIM card. Servers send the orbits of all satellites whatever the cell is, so this one
  * always sends the same invented cell and number, and never the position. The server only sees the IP address.
@@ -10,6 +10,7 @@
  */
 #include <dlfcn.h>
 #include <errno.h>
+#include <math.h>
 #include <netdb.h>
 #include <poll.h>
 #include <stdbool.h>
@@ -21,7 +22,11 @@
 #include "supl.h"
 
 #define TIMEOUT 10                      /* s, for each step */
-#define MAXMSG  16384
+#define MAXMSG  32768
+#define P2_34 (P2_33 / 2)
+#define P2_46 (P2_40 / 64)
+#define P2_59 (P2_55 / 16)
+#define P2_66 (P2_55 / 2048)
 
 struct bits { uint8_t *d; size_t n, at; bool bad; };    /* n and at in bits */
 
@@ -57,74 +62,42 @@ static void copy(struct bits *to, struct bits *from, size_t n)
 /* ---- the messages to the server ---- */
 struct slp { uint8_t d[256]; size_t n; };                /* the number of the session on the server, as it came, in bits */
 
-static void head(struct bits *b, const struct slp *slp, int message)
-{
-	struct bits s = { (uint8_t *)slp->d, slp->n, 0, false };
+/* What follows the head never changes, made with tools/supl-request.py: START and POS INIT say "GNSS with LPP, the device calculates" and the invented cell, POS INIT also what we want */
+static const uint8_t start[25] = {
+	0x14, 0x00, 0x20, 0xc8, 0x80, 0x5e, 0x00, 0x42, 0xf0, 0x0c, 0x00, 0x82, 0x06, 0x0c, 0x04, 0x00, 0x00, 0x00, 0x40, 0x10, 0x00, 0x10, 0x00, 0x12,
+	0x00,
+};
+static const uint8_t posinit[81] = {
+	0x12, 0x80, 0x04, 0x19, 0x10, 0x0b, 0xc0, 0x08, 0x5e, 0x01, 0x80, 0x10, 0x40, 0xc1, 0x80, 0x80, 0x00, 0x00, 0x08, 0x02, 0x00, 0x02, 0x00, 0x02,
+	0x48, 0x03, 0x64, 0x00, 0x19, 0x69, 0x01, 0x00, 0x08, 0x11, 0x89, 0x06, 0x10, 0x00, 0x87, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf8, 0x40,
+	0x1a, 0x1f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xe1, 0x04, 0x88, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x82, 0x02, 0x01, 0x0f,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xf0, 0x00,
+};
 
-	put(b, 0, 16);                  /* the length, at the end */
-	put(b, 1, 8); put(b, 0, 8); put(b, 0, 8);       /* version 1.0.0 */
-	put(b, 1, 1);
-	put(b, slp->n > 0, 1);
-	put(b, 1, 16);                  /* our number of the session */
-	put(b, 3, 4);                   /* "IMSI": invented */
-	for (int i = 0; i < 8; i++)
-		put(b, i < 2 ? 0x00 : 0x11, 8);
-	copy(b, &s, slp->n);
-	put(b, message, 4);
-}
-static void capabilities(struct bits *b)
+static size_t make(uint8_t *d, size_t room, const struct slp *slp, int message)
 {
-	put(b, 0, 1);
-	put(b, 0, 1); put(b, 0x20, 7);  /* technology: A-GPS, the device calculates */
-	put(b, 1, 2);                   /* and prefers it */
-	put(b, 0, 1); put(b, 2, 3);     /* protocol: RRLP */
-}
-static void cell(struct bits *b)
-{
-	put(b, 0, 1);
-	put(b, 0, 3);                   /* GSM */
-	put(b, 0, 3);
-	put(b, 1, 10); put(b, 1, 10); put(b, 1, 16); put(b, 1, 16);     /* country 1, network 1, area 1, cell 1: none that exists */
-	put(b, 0, 1); put(b, 1, 2);     /* current */
-}
-static size_t finish(struct bits *b)
-{
-	size_t n = (b->at + 7) / 8;
-
-	b->d[0] = n >> 8;
-	b->d[1] = n;
-	return b->bad ? 0 : n;
-}
-static size_t make(uint8_t *d, size_t room, const struct slp *slp, int message, int ref)
-{
-	struct bits b = { d, room * 8, 0, false };
+	struct bits b = { d, room * 8, 0, false }, s = { (uint8_t *)slp->d, slp->n, 0, false }, body = { (uint8_t *)(message == 1 ? start : posinit), 0, 0, false };
+	size_t n;
 
 	memset(d, 0, room);
-	head(&b, slp, message);
-	switch (message) {
-	case 1:                         /* START */
-		put(&b, 0, 2);
-		capabilities(&b);
-		cell(&b);
-		break;
-	case 3:                         /* POS INIT */
-		put(&b, 0, 1); put(&b, 8, 4);   /* only with the list of what we want */
-		capabilities(&b);
-		put(&b, 0, 2);
-		put(&b, 0x49, 9);       /* ionosphere, time, orbits */
-		cell(&b);
-		break;
-	case 4:                         /* POS: "got it, go on" */
-		put(&b, 0, 2);
-		put(&b, 2, 3);
-		put(&b, 0, 13);         /* one byte */
-		put(&b, ref, 3); put(&b, 3, 4); put(&b, 0, 1);
-		break;
-	case 5:                         /* END */
+	put(&b, 0, 16);                 /* the length, at the end */
+	put(&b, 2, 8); put(&b, 0, 8); put(&b, 0, 8);    /* version 2.0.0 */
+	put(&b, 1, 1);
+	put(&b, slp->n > 0, 1);
+	put(&b, 1, 16);                 /* our number of the session */
+	put(&b, 3, 4);                  /* "IMSI": invented */
+	for (int i = 0; i < 8; i++)
+		put(&b, i < 2 ? 0x00 : 0x11, 8);
+	copy(&b, &s, slp->n);
+	put(&b, message, 4);
+	body.n = message == 1 ? sizeof(start) * 8 : message == 3 ? sizeof(posinit) * 8 : 0;
+	copy(&b, &body, body.n);
+	if (message == 5)               /* END */
 		put(&b, 0, 4);
-		break;
-	}
-	return finish(&b);
+	n = (b.at + 7) / 8;
+	d[0] = n >> 8;
+	d[1] = n;
+	return b.bad ? 0 : n;
 }
 
 /* ---- the messages from the server ---- */
@@ -172,118 +145,325 @@ static int open_message(struct bits *b, struct slp *slp)        /* returns its k
 		return -1;
 	return b->bad ? -1 : (int)get(b, 3);
 }
-static void orbit(struct bits *b, eph_t *e, gtime_t now)
+/*
+ * LPP. A SEQUENCE with room for later versions begins with a bit that says whether something new is at its end. That comes with its length and can be skipped: so what this program does not
+ * know does no harm.
+ */
+static size_t length(struct bits *b)
 {
-	const double sc = PI;
+	if (!get(b, 1))
+		return get(b, 7);
+	if (!get(b, 1))
+		return get(b, 14);
+	b->bad = true;                  /* in parts of 16 KB: not here */
+	return 0;
+}
+static void skip(struct bits *b, size_t n)
+{
+	if (b->bad || b->n - b->at < n)
+		b->bad = true;
+	else
+		b->at += n;
+}
+static void later(struct bits *b, bool some)
+{
+	int n;
+	uint32_t have[2] = { 0 };
 
-	memset(e, 0, sizeof(*e));
-	e->code = get(b, 2);
-	e->sva = get(b, 4);
-	e->svh = get(b, 6);
-	e->iodc = get(b, 10);
-	e->iode = e->iodc & 0xff;
-	e->flag = get(b, 1);
-	get(b, 23); get(b, 24); get(b, 24); get(b, 16);
-	e->tgd[0] = get_signed(b, 8) * P2_31;
-	double toc = get(b, 16) * 16.0;
-	e->f2 = get_signed(b, 8) * P2_55;
-	e->f1 = get_signed(b, 16) * P2_43;
-	e->f0 = get_signed(b, 22) * P2_31;
-	e->crs = get_signed(b, 16) * P2_5;
-	e->deln = get_signed(b, 16) * P2_43 * sc;
-	e->M0 = get_signed(b, 32) * P2_31 * sc;
-	e->cuc = get_signed(b, 16) * P2_29;
-	e->e = get(b, 32) * P2_33;
-	e->cus = get_signed(b, 16) * P2_29;
-	double a = get(b, 32) * P2_19;
-	e->A = a * a;
-	e->toes = get(b, 16) * 16.0;
-	e->fit = get(b, 1) ? 0 : 4;
-	get(b, 5);
-	e->cic = get_signed(b, 16) * P2_29;
-	e->OMG0 = get_signed(b, 32) * P2_31 * sc;
-	e->cis = get_signed(b, 16) * P2_29;
-	e->i0 = get_signed(b, 32) * P2_31 * sc;
-	e->crc = get_signed(b, 16) * P2_5;
-	e->omg = get_signed(b, 32) * P2_31 * sc;
-	e->OMGd = get_signed(b, 24) * P2_43 * sc;
-	e->idot = get_signed(b, 14) * P2_43 * sc;
-	/* no week comes with an orbit: the nearest one to now */
+	if (!some)
+		return;
+	if (get(b, 1)) {                /* more than 64 */
+		b->bad = true;
+		return;
+	}
+	n = get(b, 6) + 1;
+	for (int i = 0; i < n; i++)
+		have[i / 32] |= get(b, 1) << i % 32;
+	for (int i = 0; i < n && !b->bad; i++)
+		if (have[i / 32] >> i % 32 & 1)
+			skip(b, length(b) * 8);
+}
+static int number(struct bits *b)       /* of something that came with a later version */
+{
+	if (get(b, 1))
+		b->bad = true;
+	return get(b, 6);
+}
+#define S(n, scale) (get_signed(b, n) * (scale))
+#define U(n, scale) (get(b, n) * (scale))
+
+static void times(eph_t *e, double toc, double toe, gtime_t now, bool bds)
+{
+	gtime_t t = bds ? gpst2bdt(now) : now;
 	int week;
-	double tow = time2gpst(now, &week);
+	double tow = bds ? time2bdt(t, &week) : time2gpst(t, &week);
 
-	week += e->toes - tow > 302400 ? -1 : e->toes - tow < -302400 ? 1 : 0;
+	/* no week comes with an orbit: the nearest one to now */
+	week += toe - tow > 302400 ? -1 : toe - tow < -302400 ? 1 : 0;
 	e->week = week;
-	e->toe = gpst2time(week, e->toes);
-	e->toc = gpst2time(week, toc);
+	e->toes = toe;
+	e->toe = bds ? bdt2gpst(bdt2time(week, toe)) : gpst2time(week, toe);
+	e->toc = bds ? bdt2gpst(bdt2time(week, toc)) : gpst2time(week, toc);
 	if (timediff(e->toc, e->toe) > 302400)
 		e->toc = timeadd(e->toc, -604800);
 	else if (timediff(e->toc, e->toe) < -302400)
 		e->toc = timeadd(e->toc, 604800);
 	e->ttr = now;
 }
-int kg_supl_decode(const uint8_t *rrlp, size_t len, gtime_t now, eph_t *eph, int n, double *ion, int *ref, bool *more)
+/* clock and orbit of a satellite, in the order and with the scales of its own navigation message. True: usable */
+static bool satellite(struct bits *b, int sys, struct kg_orbits *o, gtime_t now)
 {
-	struct bits b = { (uint8_t *)rrlp, len * 8, 0, false };
-	uint32_t have, c;
+	const double sc = PI;
+	eph_t e = { 0 };
+	geph_t g = { 0 };
+	bool x = get(b, 1), y = get(b, 1), z;
+	int prn = get(b, 6) + 1, health, iod, kind;
+	double toc = -1, toe = -1, a;
+	size_t end = 0;
 
-	*more = false;
-	*ref = get(&b, 3);
-	if (get(&b, 4) != 2)            /* AssistanceData */
-		return -1;
-	get(&b, 1);
-	have = get(&b, 6);
-	if (have & 0x38)                /* data of the mobile phone network */
-		return -1;
-	if (have & 4) {
-		c = get(&b, 9);
-		if (c & 0x100) {        /* time */
-			bool gsm = get(&b, 1), tow = get(&b, 1);
-
-			get(&b, 23); get(&b, 10);
-			if (gsm)
-				get(&b, 24), get(&b, 24);
-			for (int i = tow ? get(&b, 4) + 1 : 0; i; i--)
-				get(&b, 24);
-		}
-		if (c & 0x80)           /* place */
-			for (int i = get(&b, 5) + 1; i; i--)
-				get(&b, 8);
-		if (c & 0x40)
-			return -1;      /* corrections: not asked for */
-		if (c & 0x20)
-			for (int i = get(&b, 4) + 1; i; i--) {
-				int prn = get(&b, 6) + 1, kind = get(&b, 3);
-				eph_t e;
-
-				if (kind == 1)
-					continue;
-				if (kind > 2)
-					return -1;
-				orbit(&b, &e, now);
-				if (b.bad)
-					return -1;
-				e.sat = satno(SYS_GPS, prn);
-				if (e.sat && e.A > 2.4e7 * 1.0 && e.A < 2.9e7 && e.e < 0.1 && n < MAXPRNGPS)
-					eph[n++] = e;
-			}
-		if (c & 0x10) {
-			static const double k[8] = { P2_30, 7.450580596923828e-09, 5.960464477539063e-08, 5.960464477539063e-08, 2048, 16384, 65536, 65536 };
-			double v[8];
-
-			for (int i = 0; i < 8; i++)
-				v[i] = get_signed(&b, 8) * k[i];
-			if (!b.bad)
-				memcpy(ion, v, sizeof(v));
-		}
-		/* anything behind this was not asked for; "more" would be behind it */
-		if (c & 0x0f)
-			return b.bad ? -1 : n;
+	later(b, y);
+	health = get(b, 8);
+	iod = get(b, 11);
+	/* the clock */
+	if (get(b, 1)) {
+		kind = 8 + number(b);
+		end = length(b) * 8;
+		end += b->at;
+	} else {
+		kind = get(b, 3);
 	}
-	if (have & 2)
-		*more = get(&b, 1);
-	return b.bad ? -1 : n;
+	if (kind == 0) {                /* Galileo: for the pairs E1/E5b (I/NAV, 0) and E1/E5a (F/NAV, 1) */
+		for (int n = get(b, 1) + 1; n && !b->bad; n--) {
+			bool tgd, id;
+			double t, f2, f1, f0, d = 0;
+			int sisa, model = 0;
+
+			z = get(b, 1); tgd = get(b, 1); id = get(b, 1);
+			t = U(14, 60); f2 = S(6, P2_59); f1 = S(21, P2_46); f0 = S(31, P2_34);
+			if (tgd)
+				d = S(10, P2_32);
+			sisa = get(b, 8);
+			if (id)
+				model = get(b, 1);
+			later(b, z);
+			e.tgd[!model] = d;
+			if (!model) {
+				toc = t; e.f2 = f2; e.f1 = f1; e.f0 = f0; e.sva = sisa;
+			}
+		}
+		e.code = 1 << 0 | 1 << 9;
+	} else if (kind == 1) {         /* GPS */
+		z = get(b, 1);
+		toc = U(16, 16); e.f2 = S(8, P2_55); e.f1 = S(16, P2_43); e.f0 = S(22, P2_31); e.tgd[0] = S(8, P2_31);
+		later(b, z);
+	} else if (kind == 3) {         /* GLONASS */
+		bool delta;
+
+		z = get(b, 1); delta = get(b, 1);
+		g.taun = S(22, P2_30); g.gamn = S(11, P2_40);
+		if (delta)
+			g.dtaun = S(5, P2_30);
+		later(b, z);
+	} else if (kind == 8) {         /* BeiDou */
+		get(b, 1);
+		e.iodc = get(b, 5); toc = U(17, 8); e.f0 = S(24, P2_33); e.f1 = S(22, P2_50); e.f2 = S(11, P2_66); e.tgd[0] = S(10, 1e-10);
+	} else if (!end) {
+		b->bad = true;
+	}
+	if (end && !b->bad)
+		skip(b, end > b->at ? end - b->at : 0);
+	/* the orbit */
+	end = 0;
+	if (get(b, 1)) {
+		kind = kind << 4 | (8 + number(b));
+		end = length(b) * 8;
+		end += b->at;
+	} else {
+		kind = kind << 4 | get(b, 3);
+	}
+	if (kind == 0x00) {
+		z = get(b, 1);
+		toe = U(14, 60); e.omg = S(32, P2_31 * sc); e.deln = S(16, P2_43 * sc); e.M0 = S(32, P2_31 * sc); e.OMGd = S(24, P2_43 * sc); e.e = U(32, P2_33); e.idot = S(14, P2_43 * sc); a = U(32, P2_19);
+		e.i0 = S(32, P2_31 * sc); e.OMG0 = S(32, P2_31 * sc); e.crs = S(16, P2_5); e.cis = S(16, P2_29); e.cus = S(16, P2_29); e.crc = S(16, P2_5); e.cic = S(16, P2_29); e.cuc = S(16, P2_29);
+		e.A = a * a; e.iode = e.iodc = iod;
+		later(b, z);
+	} else if (kind == 0x11) {
+		bool more;
+
+		z = get(b, 1); more = get(b, 1);
+		e.sva = get(b, 4); e.fit = get(b, 1) ? 0 : 4;
+		toe = U(16, 16); e.omg = S(32, P2_31 * sc); e.deln = S(16, P2_43 * sc); e.M0 = S(32, P2_31 * sc); e.OMGd = S(24, P2_43 * sc); e.e = U(32, P2_33); e.idot = S(14, P2_43 * sc); a = U(32, P2_19);
+		e.i0 = S(32, P2_31 * sc); e.OMG0 = S(32, P2_31 * sc); e.crs = S(16, P2_5); e.cis = S(16, P2_29); e.cus = S(16, P2_29); e.crc = S(16, P2_5); e.cic = S(16, P2_29); e.cuc = S(16, P2_29);
+		e.A = a * a; e.iodc = iod; e.iode = iod & 0xff;
+		if (more) {
+			e.code = get(b, 2); e.flag = get(b, 1);
+			skip(b, 23 + 24 + 24 + 16 + 5);
+		}
+		later(b, z);
+	} else if (kind == 0x33) {
+		z = get(b, 1);
+		g.age = get(b, 5); get(b, 2); get(b, 1); get(b, 2);
+		for (int i = 0; i < 3; i++) {
+			g.pos[i] = S(27, P2_11 * 1e3); g.vel[i] = S(24, P2_20 * 1e3); g.acc[i] = S(5, P2_30 * 1e3);
+		}
+		later(b, z);
+	} else if (kind == 0x88) {
+		get(b, 1);
+		e.iode = get(b, 5); e.sva = get(b, 4); toe = U(17, 8); a = U(32, P2_19); e.e = U(32, P2_33); e.omg = S(32, P2_31 * sc); e.deln = S(16, P2_43 * sc); e.M0 = S(32, P2_31 * sc);
+		e.OMG0 = S(32, P2_31 * sc); e.OMGd = S(24, P2_43 * sc); e.i0 = S(32, P2_31 * sc); e.idot = S(14, P2_43 * sc); e.cuc = S(18, P2_31); e.cus = S(18, P2_31); e.crc = S(18, P2_6); e.crs = S(18, P2_6);
+		e.cic = S(18, P2_31); e.cis = S(18, P2_31); e.A = a * a;
+	} else if (!end) {
+		b->bad = true;          /* its length is not known */
+	}
+	if (end && !b->bad)
+		skip(b, end > b->at ? end - b->at : 0);
+	later(b, x);
+	if (b->bad)
+		return false;
+	if (sys == SYS_GLO && kind == 0x33) {
+		/* iod: the time, in quarters of an hour of the day in Moscow */
+		double tow, day, tod = (iod & 0x7f) * 900 - 10800;
+		int week, sat = satno(SYS_GLO, prn);
+		gtime_t utc = gpst2utc(now);
+
+		tow = time2gpst(utc, &week);
+		day = floor(tow / 86400) * 86400;
+		tow -= day;
+		tod += tod < tow - 43200 ? 86400 : tod > tow + 43200 ? -86400 : 0;
+		g.toe = utc2gpst(gpst2time(week, day + tod));
+		g.tof = now;
+		g.iode = iod & 0x7f;
+		g.svh = health >> 7;
+		g.sat = sat;
+		g.frq = KG_NOFRQ;
+		if (!sat || norm(g.pos, 3) < 2.4e7 || norm(g.pos, 3) > 2.7e7)
+			return false;
+		o->geph[prn - 1] = g;
+		return true;
+	}
+	if ((sys == SYS_GPS && kind == 0x11) || (sys == SYS_GAL && kind == 0x00) || (sys == SYS_CMP && kind == 0x88)) {
+		if (toc < 0 || toe < 0 || toc >= 604800 || toe >= 604800 || e.A < 2.4e7 || e.A > 4.4e7 || e.e > 0.1 || !(e.sat = satno(sys, prn)) || o->n >= (int)(sizeof(o->eph) / sizeof(*o->eph)))
+			return false;
+		times(&e, toc, toe, now, sys == SYS_CMP);
+		e.svh = sys == SYS_CMP ? health >> 7 : sys == SYS_GPS ? health >> 2 : health;
+		o->eph[o->n++] = e;
+		return true;
+	}
+	return false;
 }
+int kg_lpp_decode(const uint8_t *d, size_t len, gtime_t now, struct kg_orbits *o, bool *last)
+{
+	static const int systems[8] = { SYS_GPS, SYS_SBS, SYS_QZS, SYS_GAL, SYS_GLO };
+	struct bits bits = { (uint8_t *)d, len * 8, 0, false }, *b = &bits;
+	uint32_t have = get(b, 4), parts, all, c;
+	bool x, y, z, xa;
+	int got = 0;
+
+	if (have & 8) {                 /* number of the transaction */
+		x = get(b, 1);
+		get(b, 1); get(b, 1); get(b, 8);
+		later(b, x);
+	}
+	*last = get(b, 1);
+	if (have & 4)
+		get(b, 8);
+	if (have & 2)
+		skip(b, get(b, 1) ? 9 : 1);
+	if (!(have & 1))
+		return b->bad ? -1 : 0;
+	if (get(b, 1) || get(b, 4) != 3 || get(b, 1) || get(b, 2))
+		return -1;              /* not ProvideAssistanceData */
+	get(b, 1);
+	parts = get(b, 4);
+	if (parts & 8)
+		later(b, get(b, 1));
+	if (!(parts & 4))
+		return b->bad ? -1 : 0;
+	get(b, 1);
+	all = get(b, 3);
+	if (all & 4) {
+		x = get(b, 1);
+		c = get(b, 4);
+		if (c & 0xd)
+			return -1;      /* time, place, rotation of the Earth: not asked for */
+		if (c & 2) {
+			y = get(b, 1);
+			c = get(b, 2);
+			if (c & 2) {
+				static const double k[8] = { P2_30, 7.450580596923828e-09, 5.960464477539063e-08, 5.960464477539063e-08, 2048, 16384, 65536, 65536 };
+				double v[8];
+
+				z = get(b, 1);
+				get(b, 2);
+				for (int i = 0; i < 8; i++)
+					v[i] = S(8, k[i]);
+				later(b, z);
+				if (!b->bad)
+					memcpy(o->ion, v, sizeof(v));
+			}
+			if (c & 1) {    /* NeQuick */
+				int flags = 0;
+
+				z = get(b, 1);
+				for (int i = 0; i < 5; i++)
+					flags += get(b, 1);
+				skip(b, 11 + 11 + 14 + flags);
+				later(b, z);
+			}
+			later(b, y);
+		}
+		later(b, x);
+	}
+	for (int n = all & 2 ? get(b, 4) + 1 : 0; n && !b->bad; n--) {
+		int sys, i;
+
+		xa = get(b, 1);
+		c = get(b, 10);
+		x = get(b, 1);
+		sys = get(b, 1) ? (number(b) == 0 ? SYS_CMP : 0) : systems[get(b, 3)];
+		later(b, x);
+		if (c & 0x3be)
+			return -1;      /* not asked for */
+		if (c & 0x40) {
+			y = get(b, 1);
+			get(b, 1);
+			for (i = get(b, 6) + 1; i && !b->bad; i--)
+				got += satellite(b, sys, o, now);
+			later(b, y);
+		}
+		if (c & 1) {            /* the channels of GLONASS; GPS: which signals */
+			int kind = get(b, 1) ? -1 : (int)get(b, 1);
+
+			if (kind < 0) {
+				number(b);
+				skip(b, length(b) * 8);
+			}
+			for (i = kind < 0 ? 0 : get(b, 6) + 1; i && !b->bad; i--) {
+				bool chan = false;
+				int prn, k = 0;
+
+				x = get(b, 1);
+				if (kind)
+					chan = get(b, 1);
+				y = get(b, 1);
+				prn = get(b, 6) + 1;
+				later(b, y);
+				z = get(b, 1);
+				get(b, 8);
+				later(b, z);
+				if (chan)
+					k = (int)get(b, 5) - 7;
+				later(b, x);
+				if (chan && !b->bad && prn <= NSATGLO && o->geph[prn - 1].sat && k >= -7 && k <= 6)
+					o->geph[prn - 1].frq = k;
+			}
+		}
+		later(b, xa);
+	}
+	return b->bad ? -1 : got;
+}
+#undef S
+#undef U
 
 /* ---- the connection ---- */
 struct tls {
@@ -381,60 +561,65 @@ static size_t hear(struct tls *t, uint8_t *d)
 	}
 	return have;
 }
-int kg_supl(const char *server, gtime_t now, eph_t *eph, double *ion, char *why, size_t whylen)
+int kg_supl(const char *server, gtime_t now, struct kg_orbits *o, char *why, size_t whylen)
 {
 	struct tls t = { .fd = -1 };
 	struct slp slp = { .n = 0 };
 	char host[128], *port;
-	uint8_t *in = malloc(MAXMSG), out[512];
+	uint8_t *in = malloc(MAXMSG), *pay = malloc(MAXMSG), out[512];
 	const char *e = NULL;
+	bool last = false;
 	int n = 0;
 
+	memset(o, 0, sizeof(*o));
 	snprintf(host, sizeof(host), "%s", server);
 	port = strrchr(host, ':');
 	if (port)
 		*port++ = 0;
-	if (!in)
+	if (!in || !pay)
 		e = "no memory";
 	else if ((t.fd = dial(host, port ? port : "7275")) < 0)
 		e = "no connection";
 	else
 		e = tls_open(&t, host);
-	if (!e && !tell(&t, out, make(out, sizeof(out), &slp, 1, 0)))
+	if (!e && !tell(&t, out, make(out, sizeof(out), &slp, 1)))
 		e = "sending failed";
-	for (int i = 0; !e && i < 20; i++) {
+	for (int i = 0; !e && !last && i < 20; i++) {
 		size_t len = hear(&t, in);
 		struct bits b = { in, len * 8, 0, false };
 		int kind = len ? open_message(&b, &slp) : -1;
 
 		if (kind == 2) {                /* RESPONSE */
-			if (!tell(&t, out, make(out, sizeof(out), &slp, 3, 0)))
+			if (!tell(&t, out, make(out, sizeof(out), &slp, 3)))
 				e = "sending failed";
 		} else if (kind == 4) {         /* POS */
-			static __thread uint8_t pay[8192];
-			bool more;
-			int ref, got;
-			size_t l;
-
-			if (get(&b, 1) | get(&b, 1) << 1 | (get(&b, 3) != 2) << 2) {
+			get(&b, 2);
+			if (get(&b, 1) != 1 || number(&b) != 0) {       /* what version 2 has added: LPP */
 				e = "unknown answer";
 				break;
 			}
-			l = get(&b, 13) + 1;
-			for (size_t k = 0; k < l; k++)
-				pay[k] = get(&b, 8);
-			got = b.bad ? -1 : kg_supl_decode(pay, l, now, eph, n, ion, &ref, &more);
-			if (got < 0) {
-				e = "unknown assistance data";
+			length(&b);
+			get(&b, 1);
+			if (get(&b, 2) != 2) {
+				e = "an answer without LPP";
 				break;
 			}
-			n = got;
-			if (!more) {
-				tell(&t, out, make(out, sizeof(out), &slp, 5, 0));
-				break;
+			for (int m = get(&b, 2) + 1; m && !e; m--) {
+				size_t l = get(&b, 16) + 1;
+				int got = -1;
+
+				if (l <= MAXMSG && !b.bad) {
+					for (size_t k = 0; k < l; k++)
+						pay[k] = get(&b, 8);
+					got = b.bad ? -1 : kg_lpp_decode(pay, l, now, o, &last);
+				}
+				if (got < 0)
+					e = "unknown assistance data";
+				else
+					n += got;
 			}
-			if (!tell(&t, out, make(out, sizeof(out), &slp, 4, ref)))
-				e = "sending failed";
+			if (last && !e)
+				tell(&t, out, make(out, sizeof(out), &slp, 5));
 		} else if (kind == 5) {
 			break;                  /* END */
 		} else {
@@ -443,6 +628,7 @@ int kg_supl(const char *server, gtime_t now, eph_t *eph, double *ion, char *why,
 	}
 	hang_up(&t);
 	free(in);
+	free(pay);
 	if (!e && !n)
 		e = "the server has no orbits";
 	if (e)

@@ -21,6 +21,7 @@ uint64_t kg_sdr_clock(const struct kg_sdr *s);                  /* of the newest
 int kg_sdr_search(struct kg_sdr *s, int ms, int threads);
 /* once per second, between two calls of kg_sdr_feed: what to look for, from the engine's knowledge */
 void kg_sdr_plan(struct kg_sdr *s, const struct kg_engine *e);
+const uint8_t *kg_sdr_raw(const struct kg_sdr *s, uint64_t *mask, uint64_t *end);      /* the ring of samples */
 size_t kg_sdr_measure(struct kg_sdr *s, const struct kg_engine *e, uint8_t *out, size_t cap);   /* a 0x49 message */
 bool kg_sdr_words(struct kg_sdr *s, uint8_t *out, size_t *len);  /* the next 0x51 message, if there is one */
 int kg_sdr_state(struct kg_sdr *s, char *out, size_t cap);       /* for people */

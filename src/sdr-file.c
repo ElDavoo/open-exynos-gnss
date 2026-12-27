@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /* The software receiver and the engine on a recording of raw samples.
- * usage: sdr-file SAMPLES -T UNIXTIME [-o ORBITS.rnx] [-z TIMEZONE | -p LAT LON ALT UNCERTAINTY] [-r LAT LON ALT] [-j THREADS] [-w SAVE.rnx] */
+ * usage: sdr-file SAMPLES -T UNIXTIME [-o ORBITS.rnx] [-z TIMEZONE | -p LAT LON ALT UNCERTAINTY] [-r LAT LON ALT] [-j THREADS] [-g (Galileo)] [-w SAVE.rnx] */
 #include "sdr.h"
+#include "gal.h"
 #include "session.h"
 #include <math.h>
 #include <stdlib.h>
@@ -18,6 +19,8 @@ int main(int argc, char **argv)
 	double unix_time = 0, ref[3] = { 0 }, rpos[3], E[9], cpu = 0;
 	const char *rnx = NULL, *save = NULL;
 	int threads = 8, sec = 0;
+	bool gal = false;
+	double gtook = 0;
 	uint64_t next = 4092250;
 	size_t n;
 	gtime_t start = { 0 };
@@ -29,6 +32,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "-T") && i + 1 < argc) unix_time = atof(argv[++i]);
 		else if (!strcmp(argv[i], "-o") && i + 1 < argc) rnx = argv[++i];
 		else if (!strcmp(argv[i], "-w") && i + 1 < argc) save = argv[++i];
+		else if (!strcmp(argv[i], "-g")) gal = true;
 		else if (!strcmp(argv[i], "-j") && i + 1 < argc) threads = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "-z") && i + 1 < argc) kg_hint_zone(&e, argv[++i]);
 		else if (!strcmp(argv[i], "-p") && i + 4 < argc) kg_set_position(&e, atof(argv[i + 1]), atof(argv[i + 2]), atof(argv[i + 3]), atof(argv[i + 4])), i += 4;
@@ -66,6 +70,15 @@ int main(int argc, char **argv)
 				printf("orbit of satellite %d\n", sat);
 		}
 		len = kg_sdr_measure(s, &e, m, sizeof(m));
+		if (gal) {
+			uint64_t mask, end;
+			const uint8_t *raw = kg_sdr_raw(s, &mask, &end);
+			double c1 = kg_boottime();
+
+			kg_gal_measure(&e, raw, mask, end, 10, 0, m, sizeof(m));
+			gtook += kg_boottime() - c1;
+			len = 16 + 116u * m[12];
+		}
 		if (!e.run && !e.verified && e.epochs < 1 && unix_time)
 			kg_set_time(&e, 0, start);
 		kg_engine_epoch(&e, m, len);
@@ -86,6 +99,14 @@ int main(int argc, char **argv)
 			}
 		}
 		printf("\n");
+		for (int i = 1; gal && e.run && i <= 36; i++) {
+			double cn0, z = kg_gal_strength(i, &cn0);
+
+			if (z > (getenv("KG_DETAIL") ? 0.1 : 4))
+				printf("      E%02d %.1f sigma, %.1f dB-Hz\n", i, z, cn0);
+			if (z > 0.1 && getenv("KG_GAL") && sec == atoi(getenv("KG_GAL")))
+				kg_gal_show(i);
+		}
 		if (getenv("KG_DETAIL"))
 			for (int i = 0; i < e.nmeas; i++)
 				printf("      %2d flags %02x cn0 %.1f el %.0f res %.1f (%.1f) rate %.2f (%.2f) %s\n", e.meas[i].num, e.meas[i].flags, e.meas[i].cn0, e.meas[i].el, e.meas[i].res, e.meas[i].sg, e.meas[i].rr, e.meas[i].rs, e.meas[i].used ? "used" : "");
@@ -93,6 +114,8 @@ int main(int argc, char **argv)
 			kg_sdr_search(s, sec == 2 ? 1000 : 3000, threads);
 	}
 	printf("tracking took %.1f ms per second of signal\n", 1000 * cpu / sec);
+	if (gal)
+		printf("Galileo took %.1f ms per second of signal\n", 1000 * gtook / sec);
 	if (save)
 		kg_orbits_save(&e.nav, save);
 	return 0;

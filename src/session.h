@@ -2,9 +2,25 @@
 #ifndef KG_SESSION_H
 #define KG_SESSION_H
 #include "kgnss.h"
+#include <pthread.h>
 #include <stdio.h>
 
+/* Galileo: every few seconds the open firmware gives a second of raw samples, and a thread looks for the satellites in them. See gal.c */
+struct kg_galileo {
+	pthread_t thread;
+	pthread_mutex_t lock;
+	bool on, running, busy, stop;   /* wanted; the thread exists; it has a job */
+	int fd;
+	struct kg_engine eng;           /* what the engine knew when the samples were asked for */
+	double asked, every, took;      /* CLOCK_BOOTTIME; s between two jobs; processor time of the last one */
+	uint8_t *ring;
+	uint8_t found[16 + 116 * 36];   /* the result, as in a 0x49 message */
+	bool fresh;
+	unsigned jobs, lost;
+	char text[200];                 /* about the last job, for people */
+};
 struct kg_session {
+	struct kg_galileo raw;
 	struct kg_engine eng;
 	struct kg_parser ps;
 	int fd;
@@ -32,11 +48,13 @@ bool kg_session_firmware(struct kg_session *s, const char *path);
 bool kg_session_start(struct kg_session *s);
 bool kg_session_step(struct kg_session *s, int timeout_ms, int wake);  /* false: the core is gone, start again */
 void kg_session_stop(struct kg_session *s);
+void kg_session_galileo(struct kg_session *s, double every);      /* before the start: look for Galileo every so many seconds; 0: never; -1: every 5 or 30, as good as the position is. Needs our own firmware from 0.6 on */
 void kg_session_list(struct kg_session *s);
 bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n);      /* for research */
 bool kg_orbits_save(const struct kg_nav *n, const char *path);
 int kg_orbits_load(struct kg_nav *n, const char *path, gtime_t now);     /* RINEX: our own, or public ones */
-int kg_orbits_merge(struct kg_nav *n, const eph_t *eph, int count, const double *ion, gtime_t now);     /* from supl.c */
+struct kg_orbits;
+int kg_orbits_merge(struct kg_nav *n, const struct kg_orbits *o, gtime_t now);        /* from supl.c */
 void kg_record(struct kg_session *s, int type, const void *d, size_t n);
 double kg_boottime(void);
 bool kg_hint_zone(struct kg_engine *e, const char *zone);       /* rough position from a time zone, "Europe/Rome" */

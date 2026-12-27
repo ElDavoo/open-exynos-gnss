@@ -144,7 +144,7 @@ static double echo(double cn0, double el, int sys)
 	/* Much steeper than noise: behind walls a weak signal often is only the reflection, 15 to 75 m too long at 12 to 18 dB-Hz */
 	double s = 3 + 3 * pow(10, fmax(0, 32 - cn0) / 12) + 1 / sin(fmax(el, 5 * D2R));
 
-	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : s;
+	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : sys == SYS_GAL ? 1.2 * s + 3 : s;	/* Galileo: its time is some ns beside that of GPS */
 }
 #define ECHO_TIME 20.0
 #define WEAK 20                         /* dB-Hz */
@@ -204,7 +204,7 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 				ionocorr(obs[i].time, &e->nav.nav, obs[i].sat, pos, azel, IONOOPT_BRDC, &ion, &vi);
 				tropcorr(obs[i].time, &e->nav.nav, pos, azel, TROPOPT_SAAS, &tro, &vi);
 			}
-			v = obs[i].P[0] - (sys == SYS_GLO ? 0 : CLIGHT * e->nav.nav.eph[obs[i].sat - 1].tgd[0]) -
+			v = obs[i].P[0] - (sys == SYS_GLO ? 0 : CLIGHT * e->nav.nav.eph[obs[i].sat - 1].tgd[sys == SYS_GAL]) -
 			    (r + x[3] - CLIGHT * dts[2 * i] + ion * SQ(FREQL1 / freq) + tro) - (sys == SYS_GLO ? x[4] : sys == SYS_CMP ? x[5] : 0);
 			sg = sqrt(SQ(noise(obs[i].SNR[0])) + SQ(echo(obs[i].SNR[0], azel[1], sys)) + SQ(e->nav.sigma[obs[i].sat - 1]));
 			for (int k = 0; k < 3; k++)
@@ -502,7 +502,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 			double ec = hypot(echo(obs[i].SNR[0], azel[1], sys), e->nav.sigma[obs[i].sat - 1]), dt = e->prev, f = exp(-(dt - e->last) / ECHO_TIME);
 			int sl = find_slot(e, obs[i].sat, dt, SQ(ec)), st = X_M + sl;
 			struct kg_slot *s = &e->slot[sl];
-			double tgd = sys == SYS_GLO ? 0 : e->nav.nav.eph[obs[i].sat - 1].tgd[0];
+			double tgd = sys == SYS_GLO ? 0 : e->nav.nav.eph[obs[i].sat - 1].tgd[sys == SYS_GAL];      /* Galileo: the clock of I/NAV is for E1 and E5b */
 			double v = obs[i].P[0] - CLIGHT * tgd - (r + e->x[X_B] - CLIGHT * dts[2 * i] + ion + tro) -
 				   (sys == SYS_GLO ? e->x[X_G] : sys == SYS_CMP ? e->x[X_C] : 0) - e->x[st], range;
 

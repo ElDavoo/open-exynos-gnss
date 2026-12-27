@@ -95,6 +95,8 @@ It reports its version as `open-exynos-gnss firmware ...`, and uses other number
 | 176-201 | BeiDou C38 to C63 |
 | 211-220 | QZSS 193 to 202 (J01 to J10), since version 0.4 |
 
+Inside the library only, never sent to the core: 84-119 are Galileo E01 to E36 (`src/gal.c` adds such records to message `0x49`).
+
 The bits of the QZSS mask in the search list mean the same with both: bit 0 is QZSS 193.
 
 ## Host to core
@@ -105,6 +107,9 @@ The bits of the QZSS mask in the search list mean the same with both: bit 0 is Q
 | `0x2b` | `03 00 00 00 01 00 01` |
 | `0x12` | u32 16, u64 clock, u32 clock offset in Hz (15 bytes sent): the frequency error found by the position solution |
 | `0x13` | search list |
+| `0x54` | only the open firmware: u32 12, u32 uncertainty of the position in m, u32 1: there is a position |
+| `0x50` | only the open firmware: the end, it switches the radio off and answers with the same |
+| `0x55` | only the open firmware, since 0.6: u32 8, u16 number of blocks of 1 KB of raw samples, then into the shared memory, see `HARDWARE.md` there |
 
 ### `0x13` search list
 

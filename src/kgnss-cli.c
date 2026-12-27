@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /* kgnss: runs the core from the command line. Needs the modem started and nobody else on /dev/gnss_ipc.
- * usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-r RECORDING] [-q] */
+ * usage: kgnss FIRMWARE [-t SECONDS] [-o ORBITS.rnx] [-p LAT LON ALT UNCERTAINTY | -z TIMEZONE] [-c] [-w SAVE.rnx] [-r RECORDING] [-g SECONDS (Galileo every so often)] [-q] */
 #include "session.h"
 #include <math.h>
 #include <stdlib.h>
@@ -47,7 +47,9 @@ static void deviations(struct kg_session *s)
 		if (!m->sat || !(m->flags & 0x20) || !kg_look(e, m->sat, t, here, &v))
 			continue;
 		/* whole seconds are the difference of the time systems */
-		d[i] = fmod(time2gpst(t, NULL) + m->trx - v.delay - m->ttx + 86400 * 8, 1);
+		d[i] = fmod(time2gpst(t, NULL) + m->trx * (1 + m->freq / FREQL1) - v.delay - m->ttx + 86400 * 8, 1);
+		if (getenv("KG_LOOK"))
+			printf("LOOK %d %.1f %.1f %.2f %.1f\n", m->num, v.az, v.el, d[i] * CLIGHT, m->cn0);
 		f[i] = m->freq - v.freq;
 		if (m->num <= 32 && m->cn0 > best) {
 			best = m->cn0;
@@ -124,6 +126,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-x") && i + 1 < argc) extra = argv[++i];
 		else if (!strcmp(argv[i], "-c")) s.chat = true;
 		else if (!strcmp(argv[i], "-r") && i + 1 < argc) s.record = fopen(argv[++i], "wb");
+		else if (!strcmp(argv[i], "-g") && i + 1 < argc) kg_session_galileo(&s, atof(argv[++i]));
 		else if (!strcmp(argv[i], "-q")) quiet = true;
 		else if (!strcmp(argv[i], "-z") && i + 1 < argc) kg_hint_zone(&s.eng, argv[++i]);
 		else if (!strcmp(argv[i], "-d") && i + 3 < argc) {

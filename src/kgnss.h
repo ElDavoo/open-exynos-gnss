@@ -40,14 +40,15 @@ struct kg_nav {
 	unsigned good, bad;
 };
 /*
- * Numbers of satellites in here: GPS 1-32, GLONASS 70-83 (its channel + 77), SBAS 120-138, BeiDou 139-201, QZSS 211-220 (193-202 + 18). Those are the numbers of the
+ * Numbers of satellites in here: GPS 1-32, GLONASS 70-83 (its channel + 77), Galileo 84-119 (gal.c, the core does not know them), SBAS 120-138, BeiDou 139-201, QZSS 211-220 (193-202 + 18). Those are the numbers of the
  * open firmware. The vendor's knows BeiDou only up to 175, and QZSS as 193 and 194
  */
 static inline bool kg_is_glo(int num) { return num >= 70 && num <= 83; }
+static inline bool kg_is_gal(int num) { return num >= 84 && num <= 119; }
 static inline bool kg_is_bds(int num) { return num >= 139 && num <= 201; }
 static inline bool kg_is_qzs(int num) { return num >= 211 && num <= 220; }
 static inline int kg_from_core(const struct kg_nav *n, int num) { return !n->ours && num >= 193 && num <= 202 ? num + 18 : num; }
-static inline int kg_to_core(const struct kg_nav *n, int num) { return n->ours || num <= 175 ? num : num == 211 || num == 212 ? num - 18 : 0; }      /* 0: it does not know it */
+static inline int kg_to_core(const struct kg_nav *n, int num) { return kg_is_gal(num) ? 0 : n->ours || num <= 175 ? num : num == 211 || num == 212 ? num - 18 : 0; }      /* 0: it does not know it */
 /* What the core adds to the frequency of the other systems, Hz. Measured with the tablet at rest: GPS shows 0 then. BeiDou is received at another place of the spectrum */
 static inline double kg_offset(const struct kg_nav *n, int sys)
 {

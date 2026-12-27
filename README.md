@@ -7,7 +7,7 @@ The core (`K140`, firmware `K140_TRK_RAM_4.0.28.a2`, device `/dev/gnss_ipc`) onl
 | | Samsung's files | This project |
 |---|---|---|
 | Programs | `gpsd` 4.8 MB, `gps.default.so` 240 KB, both closed | `gps.default.so` 635 KB, open; no daemon |
-| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou |
+| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and **Galileo** with the open firmware |
 | Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received, without a network; or, if assisted GPS is switched on in Android, current ones from a SUPL server |
 | Position | closed | Kalman filter on top of [RTKLIB](https://github.com/rtklibexplorer/RTKLIB) |
 
@@ -23,7 +23,8 @@ Tested on one SM-T585, indoors at a window, in December 2026, with the open firm
 - The system's clock from the satellites: Android has a service for it, switched on by an overlay for `android` with `config_enableGnssTimeUpdateService` = true and `gnss` in `config_autoTimeSourcesPriority`.
 - Raw measurements and the satellites' original messages for apps (`GnssMeasurement`, `GnssNavigationMessage`): in Android, 45 events in 50 s with up to 8 satellites, and GPS subframes 1 to 5 of three satellites, tried with [`android/Nav.java`](android/Nav.java). Positions calculated from nothing but these values agree with the library's own (`replay -a`)
 - Orbits calculated forward by the device (`src/predict.c`), against what the satellites sent later: GPS and BeiDou 45 m after 16 hours and 200 to 250 m after 2.5 days (3D, median), clocks 1 to 3 m. GLONASS 110 m and 500 m. The position of the Earth's pole, which this needs, is found from four received orbits to 0.01 seconds of arc
-- Assisted GPS (SUPL, `src/supl.c`): all 32 GPS orbits in about one second. In Android, with all stored orbits deleted, the first position came after 28, 45 and 58 s, and once not within 110 s; without assistance never within 110 s (4 of 4). The server sends GPS only, and few GPS satellites can be seen from that window. With older orbits of its own the library needs 25 to 33 s without any network
+- Assisted GPS (SUPL 2 with LPP, `src/supl.c`): the current orbits of **all four systems** in one answer of 8 KB, 121 in 0.4 s over LTE. Compared with the public orbits of the IGS: GPS and BeiDou identical, Galileo and GLONASS within 2 m of the neighbouring set. (Until 27 December it asked with RRLP and got GPS only; then the first position came after 28, 45 and 58 s, and once not within 110 s, without assistance never within 110 s.) With older orbits of its own the library needs 25 to 33 s without any network
+- **Galileo** (`src/gal.c`): the correlation engine of the core cannot make its codes, so the open firmware hands over 1.2 s of raw samples every 5 s, or every 30 s when the position is good, and the main processor looks for the pilot signal E1-C where it has to be. 1.6 s of processor time for each, at low priority. At a window 3 to 6 satellites from 12 dB-Hz on, up to 5 of them used; Android's apps see them as Galileo, with raw measurements. In three rounds in turns 9.0 to 11.5 satellites were used with it and 7.5 to 8.6 without; whether positions get better cannot be told from so few. Its orbits come only through SUPL or from a file
 - Works again after deep sleep, 3 of 3 times, with a position after 17 to 20 s
 - The week of GPS (1024 weeks, next rollover in 2038) is completed with BeiDou's full week number or, without it, with the date of the software. A wrong clock of the system does not matter: tested with one hour off (first position after 34 s) and without any clock (time and week found, but too few satellites for a position in that test)
 - Runs in Android's GNSS service with SELinux enforcing
@@ -41,7 +42,7 @@ Not tested or missing:
 - Heights can be wrong by 40 m at a window, where most satellites are on one side
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
 - QZSS (Japan and its neighbours) is written, but was never received: no such satellite can be seen from Europe. Tested are only the codes (calculated in two ways), the messages (packed and read again) and a simulated position in Tokyo
-- Galileo and SBAS
+- SBAS: no such satellite arrives where the tablet can be, see the README of the firmware. The navigation messages of Galileo
 
 ## Devices with this chip
 
@@ -60,7 +61,9 @@ It asks only while an app uses GPS, only if "assisted GPS" is on (`settings get 
 - [`PROTOCOL.md`](PROTOCOL.md): how to talk to the core: start, frames ("BETP"), search list, measurements, navigation data
 - `src/betp.c`, `session.c`, `list.c`: the protocol
 - `src/nav.c`, `engine.c`: orbits and position
-- `src/supl.c`: the SUPL client, 400 lines, no other dependency than the device's `libssl`
+- `src/supl.c`: the SUPL client with its own LPP decoder, 640 lines, no other dependency than the device's `libssl`
+- `src/gal.c`, `e1c.h`: Galileo E1-C from raw samples, and its codes (from the public ICD)
+- `src/sdr.c`, `sdr-file.c`: GPS and Galileo from a recording of raw samples, on a PC
 - `src/hal.c`: the Android library with the classic `hardware/gps.h` interface
 - `src/kgnss-cli.c`: a command line program for Linux and Android
 - `src/test.c`: tests with simulated satellites
@@ -70,7 +73,7 @@ It asks only while an app uses GPS, only if "assisted GPS" is on (`settings get 
 
 ## Security
 
-The library runs in a system service and takes data from outside: from the core (whose messages follow what the radio receives) and, with assisted GPS, from a server. `scripts/fuzz.sh core` and `scripts/fuzz.sh supl` run this code with random and changed input under address and undefined behaviour checks (clang, libFuzzer). On 26 December that found four faults, now corrected: a version message shorter than four bytes was read beyond its end, and a senseless clock, time or frequency of the core was calculated with instead of refused. After that 120,000 inputs made from real recordings, and 380,000 for the server's answers, found nothing more. Not covered: orbit files, which only the library itself writes.
+The library runs in a system service and takes data from outside: from the core (whose messages follow what the radio receives) and, with assisted GPS, from a server. `scripts/fuzz.sh core` and `scripts/fuzz.sh supl` run this code with random and changed input under address and undefined behaviour checks (clang, libFuzzer). On 26 December that found four faults, now corrected: a version message shorter than four bytes was read beyond its end, and a senseless clock, time or frequency of the core was calculated with instead of refused. After that 120,000 inputs made from real recordings, and 380,000 for the server's answers, found nothing more, nor did 434,000 for the new LPP decoder on 27 December. Not covered: orbit files, which only the library itself writes.
 
 ## Building
 

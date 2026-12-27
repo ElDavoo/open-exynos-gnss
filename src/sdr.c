@@ -161,6 +161,7 @@ void kg_sdr_reset(struct kg_sdr *s)
 	s->tnow = -1e10;
 	pthread_mutex_unlock(&s->lock);
 }
+const uint8_t *kg_sdr_raw(const struct kg_sdr *s, uint64_t *mask, uint64_t *end) { *mask = HIST - 1; *end = s->n; return s->raw; }
 uint64_t kg_sdr_clock(const struct kg_sdr *s) { return 4 * s->n; }
 
 /* ---- tracking ---- */
@@ -506,11 +507,18 @@ static void window(struct kg_sdr *s, struct chan *c)
 		double t = s->tnow + (c->S - MS_TICKS * (c->p - c->off)) / KG_TICK - 0.077;     /* roughly the satellite's time at bit 0 */
 
 		if (!c->sure)
-			find_time(c, lround(t * 50), (int)(s->tunc * 50) + 5);
+			find_time(c, lround(t * 50), (int)(s->tunc * 50) + 605);        /* also two subframes farther: one beside the right one looks nearly the same */
 	}
 	bits_ready(s, c);
 }
 
+/* Once the edges of the bits are known a window ends with one: a bit that lay across the end was lost, and with it the unbroken row that the time is read from */
+static int window_length(const struct chan *c)
+{
+	int lead = (int)(((c->off - (c->p - c->fill)) % 20 + 20) % 20);
+
+	return c->windows < 3 ? WIN / 2 : c->synced && lead ? WIN - 20 + lead : WIN;
+}
 void kg_sdr_feed(struct kg_sdr *s, const uint8_t *raw, size_t n)
 {
 	while (n) {
@@ -557,7 +565,7 @@ void kg_sdr_feed(struct kg_sdr *s, const uint8_t *raw, size_t n)
 
 		while (c->prn && c->S + 1.01 * MS_TICKS + 1200 < 4.0 * s->n) {
 			correlate(s, c);
-			if (c->fill == (c->windows < 3 ? WIN / 2 : WIN))
+			if (c->fill == window_length(c))
 				window(s, c);
 		}
 	}
@@ -831,7 +839,7 @@ size_t kg_sdr_measure(struct kg_sdr *s, const struct kg_engine *e, uint8_t *out,
 		int flags = 1;
 		struct kg_view v;
 
-		if (!c->prn || c->windows < 5 || c->snr < 0.15)
+		if (!c->prn || c->windows < 5 || c->snr < 0.15 || (!c->sure && c->cn0 < 18))       /* so weak and without a time of its own: often no satellite at all */
 			continue;
 		P = period(c->F);
 		k = floor((clock - c->S) / P);
