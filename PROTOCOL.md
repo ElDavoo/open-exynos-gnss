@@ -99,7 +99,7 @@ It reports its version as `open-exynos-gnss firmware ...`, and uses other number
 | 176-201 | BeiDou C38 to C63 |
 | 211-220 | QZSS 193 to 202 (J01 to J10), since version 0.4 |
 
-Inside the library only, never sent to the core: 84-119 are Galileo E01 to E36 (`src/gal.c` adds such records to message `0x49`).
+Inside the library only, never sent to the core: 33-46 are NavIC I01 to I14, 241-249 the L1S signals 183 to 191 of QZSS, 84-119 are Galileo E01 to E36 (`src/gal.c` adds such records to message `0x49`).
 
 The bits of the QZSS mask in the search list mean the same with both: bit 0 is QZSS 193.
 

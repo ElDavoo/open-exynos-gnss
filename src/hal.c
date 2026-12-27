@@ -21,6 +21,7 @@
 #undef GNSS_NAVIGATION_MESSAGE_TYPE_GPS_L1CA    /* gps.h replaces the right name by one that does not exist */
 #include "session.h"
 #include "supl.h"
+enum { IRNSS = 7 };                       /* NavIC: these headers are older than its place in Android */
 
 /* the open firmware if it is there, else the one from Samsung's gpsd */
 static const char *const firmware[] = { "/vendor/firmware/open-gnss-k140.bin", "/vendor/firmware/kepler-k140.bin" };
@@ -158,6 +159,7 @@ static void constellation(int num, int sat, uint8_t *system, int16_t *svid)
 	int prn = 0, sys = sat ? satsys(sat, &prn) : 0;
 
 	if (num <= 32) { *system = GNSS_CONSTELLATION_GPS; *svid = num; }
+	else if (kg_is_irn(num)) { *system = IRNSS; *svid = num - 32; }
 	else if (kg_is_glo(num)) { *system = GNSS_CONSTELLATION_GLONASS; *svid = sys == SYS_GLO ? prn : num - 77 + 100; }
 	else if (kg_is_qzs(num)) { *system = GNSS_CONSTELLATION_QZSS; *svid = num - 18; }
 	else if (kg_is_bds(num)) { *system = GNSS_CONSTELLATION_BEIDOU; *svid = num - 138; }
@@ -167,16 +169,19 @@ static void constellation(int num, int sat, uint8_t *system, int16_t *svid)
 /* The satellites in the sentences of NMEA 4.11: GSA (which are used, and what their geometry does to the errors) and GSV (all, four in each). dop: of the whole, HDOP is [2] */
 static void sentences(const GnssSvStatus *sv, const double dop[4], int64_t utc)
 {
-	static const struct { int system, id, add; char talker[3]; } sys[6] = { { GNSS_CONSTELLATION_GPS, 1, 0, "GP" }, { GNSS_CONSTELLATION_GLONASS, 2, 64, "GL" },
+	static const struct { int system, id, add; char talker[3]; } sys[7] = { { GNSS_CONSTELLATION_GPS, 1, 0, "GP" }, { GNSS_CONSTELLATION_GLONASS, 2, 64, "GL" },
 		{ GNSS_CONSTELLATION_GALILEO, 3, 0, "GA" }, { GNSS_CONSTELLATION_BEIDOU, 4, 0, "GB" }, { GNSS_CONSTELLATION_QZSS, 5, -192, "GQ" },
-		{ GNSS_CONSTELLATION_SBAS, 1, -87, "GP" } };   /* NMEA: 33 to 64 */
+		{ GNSS_CONSTELLATION_SBAS, 1, -87, "GP" },     /* NMEA: 33 to 64, and the higher ones as they are */
+		{ IRNSS, 6, 0, "GI" } };
 	char b[120];
 
-	for (int k = 0; k < 6; k++) {
+	for (int k = 0; k < 7; k++) {
 		int used = 0, all = 0, n = 0, at = 0;
+#define OTHER(o) ((o).constellation != sys[k].system || (sys[k].add == -87 && (o).svid > 158))
+#define NUMBER(o) ((o).svid + (sys[k].add == -87 && (o).svid > 151 ? 0 : sys[k].add))
 
 		for (int i = 0; i < sv->num_svs; i++)
-			if (sv->gnss_sv_list[i].constellation == sys[k].system) {
+			if (!OTHER(sv->gnss_sv_list[i])) {
 				all++;
 				used += !!(sv->gnss_sv_list[i].flags & GNSS_SV_FLAGS_USED_IN_FIX);
 			}
@@ -184,7 +189,7 @@ static void sentences(const GnssSvStatus *sv, const double dop[4], int64_t utc)
 			at = snprintf(b, sizeof(b), "GNGSA,A,3");
 			for (int i = 0; i < sv->num_svs && n < 12; i++)
 				if (sv->gnss_sv_list[i].constellation == sys[k].system && sv->gnss_sv_list[i].flags & GNSS_SV_FLAGS_USED_IN_FIX) {
-					at += snprintf(b + at, sizeof(b) - at, ",%02d", sv->gnss_sv_list[i].svid + sys[k].add);
+					at += snprintf(b + at, sizeof(b) - at, ",%02d", NUMBER(sv->gnss_sv_list[i]));
 					n++;
 				}
 			for (; n < 12; n++)
@@ -196,11 +201,11 @@ static void sentences(const GnssSvStatus *sv, const double dop[4], int64_t utc)
 		for (int i = 0; i < sv->num_svs; i++) {
 			const GnssSvInfo *o = &sv->gnss_sv_list[i];
 
-			if (o->constellation != sys[k].system)
+			if (OTHER(*o))
 				continue;
 			if (n % 4 == 0)
 				at = snprintf(b, sizeof(b), "%sGSV,%d,%d,%02d", sys[k].talker, (all + 3) / 4, n / 4 + 1, all);
-			at += snprintf(b + at, sizeof(b) - at, ",%02d,%02.0f,%03.0f,%02.0f", o->svid + sys[k].add, fmax(o->elevation, 0), o->azimuth, o->c_n0_dbhz);
+			at += snprintf(b + at, sizeof(b) - at, ",%02d,%02.0f,%03.0f,%02.0f", NUMBER(*o), fmax(o->elevation, 0), o->azimuth, o->c_n0_dbhz);
 			if (++n % 4 == 0 || n == all) {
 				snprintf(b + at, sizeof(b) - at, ",%d", sys[k].id == 3 ? 7 : 1);        /* the signal: E1 is number 7, the others are 1 */
 				nmea(b, utc);
@@ -220,7 +225,7 @@ static void page(void *arg, const struct kg_page *p)
 	if (!report)
 		return;
 	constellation(p->num, kg_sat(&s.eng.nav, p->num), &system, &m.svid);
-	m.type = system == GNSS_CONSTELLATION_SBAS ? 0x0201 /* SBS in the newer interface */ : system == GNSS_CONSTELLATION_GALILEO ? GNSS_NAVIGATION_MESSAGE_TYPE_GAL_I : system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
+	m.type = system == IRNSS ? 0x0703 /* IRN_L1 */ : system == GNSS_CONSTELLATION_SBAS ? 0x0201 /* SBS in the newer interface */ : system == GNSS_CONSTELLATION_GALILEO ? GNSS_NAVIGATION_MESSAGE_TYPE_GAL_I : system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
 		 GNSS_NAVIGATION_MESSAGE_TYPE_GPS_L1CA;         /* QZSS: the type has no name in this old interface, the number of the satellite tells it */
 	report(&m);
 }
@@ -310,7 +315,8 @@ static void epoch(void *a, struct kg_session *k)
 				o->elevation = v.el;
 				o->azimuth = v.az;
 			}
-		} else if (kg_is_sbs(m->num) && p && unc < 1e6) {       /* until its message with the orbit comes: where it is said to stand */
+		}
+		if (!o->elevation && !o->azimuth && kg_is_sbs(m->num) && p && unc < 1e6) {       /* until its message with the orbit comes: where it is said to stand */
 			double az = 0, el = kg_sbas_elevation(kg_sbs_prn(m->num), p, &az);
 
 			if (el < 90) {
@@ -328,18 +334,21 @@ static void epoch(void *a, struct kg_session *k)
 	}
 	/* Galileo is measured every 5 or 30 s, and stays in the list until the next time */
 	{
-		static GnssSvInfo gal[36 + SBAS_N];
-		static double seen[36 + SBAS_N];
+		static GnssSvInfo gal[36 + SBAS_N + IRN_N];
+		static double seen[36 + SBAS_N + IRN_N];
 
 		for (int i = 0; i < sv.num_svs; i++)
 			if (sv.gnss_sv_list[i].constellation == GNSS_CONSTELLATION_GALILEO) {
 				gal[sv.gnss_sv_list[i].svid - 1] = sv.gnss_sv_list[i];
 				seen[sv.gnss_sv_list[i].svid - 1] = t;
-			} else if (sv.gnss_sv_list[i].constellation == GNSS_CONSTELLATION_SBAS && sv.gnss_sv_list[i].svid >= SBAS_MIN && sv.gnss_sv_list[i].svid <= SBAS_MAX) {
-				gal[36 + sv.gnss_sv_list[i].svid - SBAS_MIN] = sv.gnss_sv_list[i];
-				seen[36 + sv.gnss_sv_list[i].svid - SBAS_MIN] = t;
+			} else if (sv.gnss_sv_list[i].constellation == GNSS_CONSTELLATION_SBAS && kg_sbas_index(sv.gnss_sv_list[i].svid) >= 0) {
+				gal[36 + kg_sbas_index(sv.gnss_sv_list[i].svid)] = sv.gnss_sv_list[i];
+				seen[36 + kg_sbas_index(sv.gnss_sv_list[i].svid)] = t;
+			} else if (sv.gnss_sv_list[i].constellation == IRNSS) {
+				gal[36 + SBAS_N + sv.gnss_sv_list[i].svid - 1] = sv.gnss_sv_list[i];
+				seen[36 + SBAS_N + sv.gnss_sv_list[i].svid - 1] = t;
 			}
-		for (int i = 0; i < 36 + SBAS_N && sv.num_svs < GNSS_MAX_SVS; i++)
+		for (int i = 0; i < 36 + SBAS_N + IRN_N && sv.num_svs < GNSS_MAX_SVS; i++)
 			if (seen[i] && seen[i] < t && t - seen[i] < 35)
 				sv.gnss_sv_list[sv.num_svs++] = gal[i];
 	}

@@ -26,6 +26,7 @@ cc_defaults {
         "-DENAGAL",
         "-DENACMP",
         "-DENAQZS",
+        "-DENAIRN",
         "-DuECC_SUPPORT_COMPRESSED_POINT=1",
         "-fvisibility=hidden",
         "-ffunction-sections",
@@ -57,8 +58,9 @@ cc_library_static {
         "third_party/RTKLIB/src/rtkcmn.c",
         "third_party/RTKLIB/src/sbas.c",
         "third_party/micro-ecc/uECC.c",
+        // BSD 2-clause, third_party/PocketSDR/LICENSE.txt
+        "third_party/PocketSDR/sdr_ldpc.c",
     ],
-    cflags: ["-w"],
 }
 
 // long sums over samples
@@ -68,7 +70,9 @@ cc_library_static {
     srcs: [
         "src/gal.c",
         "src/galnav.c",
-        "src/geo.c",
+        "src/navic.c",
+        "src/sbas.c",
+        "src/fft.c",
     ],
     cflags: [
         "-O3",
@@ -82,15 +86,14 @@ cc_library_static {
     srcs: [
         "src/betp.c",
         "src/engine.c",
-        "src/fft.c",
         "src/follow.c",
+        "src/geo.c",
         "src/list.c",
         "src/nav.c",
         "src/osnma.c",
         "src/p521.c",
         "src/predict.c",
         "src/raw.c",
-        "src/sbas.c",
         "src/session.c",
         "src/supl.c",
     ],

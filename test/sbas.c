@@ -88,7 +88,8 @@ int main(int argc, char **argv)
 		gauss[i] = u * cos(w);
 		gauss[i + 1] = u * sin(w);
 	}
-	for (int prn = SBAS_MIN; prn <= SBAS_MAX; prn++) {
+	for (int i = 0; i < SBAS_N; i++) {
+		int prn = kg_sbas_prn(i);
 		struct kg_sbas_hit h, o;
 		struct kg_sbasnav s = { .message = on };
 		double clock = (int64_t)(next() % 6000) - 3000, dop = (int64_t)(next() % 400) - 200, F = clock + dop, d;
@@ -103,7 +104,7 @@ int main(int argc, char **argv)
 		t_first = worst = 0;
 		n++;
 		ok = kg_sbas_find(raw, ~0ull, (size_t)(1.1 * KG_TICK / 4), 1000, prn, clock, 3, &h);
-		all += kg_sbas_find(raw, ~0ull, (size_t)(1.1 * KG_TICK / 4), 1000, prn == SBAS_MAX ? SBAS_MIN : prn + 1, clock, 3, &o);      /* the neighbour must not be there */
+		all += kg_sbas_find(raw, ~0ull, (size_t)(1.1 * KG_TICK / 4), 1000, kg_sbas_prn((i + 1) % SBAS_N), clock, 3, &o);      /* the neighbour must not be there */
 		d = (h.tick - first) / len_;
 		d = (d - floor(d + 0.5)) * 1023;
 		if (!ok || fabs(d) > 1) {

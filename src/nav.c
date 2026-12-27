@@ -46,8 +46,10 @@ int kg_sat(const struct kg_nav *n, int num)
 		return satno(SYS_CMP, num - 138);
 	if (kg_is_qzs(num))
 		return satno(SYS_QZS, num - 18);
-	if (kg_is_sbs(num))
-		return satno(SYS_SBS, kg_sbs_prn(num));
+	if (kg_is_irn(num))
+		return satno(SYS_IRN, num - 32);
+	if (kg_is_sbs(num))                             /* L1S: a second signal of a satellite of QZSS, not used for the position */
+		return kg_sbs_prn(num) > 158 ? 0 : satno(SYS_SBS, kg_sbs_prn(num));
 	return 0;
 }
 int kg_num(const struct kg_nav *n, int sat)
@@ -62,6 +64,8 @@ int kg_num(const struct kg_nav *n, int sat)
 		return prn + 138;
 	if (sys == SYS_QZS)
 		return prn + 18;
+	if (sys == SYS_IRN)
+		return prn + 32;
 	if (sys == SYS_SBS)
 		return kg_sbs_num(prn);
 	if (sys == SYS_GLO && n->nav.geph[prn - 1].sat)

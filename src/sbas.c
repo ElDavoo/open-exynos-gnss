@@ -19,15 +19,17 @@ enum { BYTES = 4092, B = 64 };
 /* The two samples of a byte count for the moment between them (1 tick), and 1023 times 4 bytes are a quarter of a byte less than a period (half of that on average) */
 #define BESIDE 1.5
 
-/* IS-GPS-200, table 3-IIa: the delay of G2 for the codes 120 to 158 */
+/* IS-GPS-200, table 3-IIa: the delay of G2 for the codes 120 to 158 and 183 to 191 */
 static const uint16_t delay[SBAS_N] = { 145, 175, 52, 21, 237, 235, 886, 657, 634, 762, 355, 1012, 176, 603, 130, 359, 595, 68, 386, 797, 456, 499, 883, 307, 127, 211, 121, 118, 163, 628, 853, 484, 289,
-	811, 202, 1021, 463, 568, 904 };
+	811, 202, 1021, 463, 568, 904, /* 183 to 191 */ 144, 476, 193, 109, 445, 291, 87, 399, 292 };
 /* Where they are said to stand (L1 C/A PRN code assignments, gps.gov, January 2026; 999: not said). They are moved now and then: this only decides which ones are looked for first */
 static const struct { int prn; float lon; const char *name; } known[] = {
 	{ 120, 999, "ANGA" }, { 121, -5, "EGNOS" }, { 122, 143.5, "SouthPAN" }, { 123, 31.5, "EGNOS" }, { 124, 178, "SouthPAN" }, { 125, -16, "SDCM" }, { 127, 55, "GAGAN" },
 	{ 128, 83, "GAGAN" }, { 129, 90.5, "MSAS" }, { 130, 140, "BDSBAS" }, { 131, -117, "WAAS" }, { 132, 93.5, "GAGAN" }, { 133, -129, "WAAS" }, { 134, 91.5, "KASS" },
 	{ 135, -125, "WAAS" }, { 136, 5, "EGNOS" }, { 137, 127, "MSAS" }, { 138, -117, "WAAS" }, { 139, -175, "MSAS" }, { 140, 95, "SDCM" }, { 141, 167, "SDCM" }, { 142, 116, "KASS" },
 	{ 143, 110.5, "BDSBAS" }, { 144, 80, "BDSBAS" }, { 145, 38.2, "Pak-SBAS" }, { 147, 999, "ANGA" }, { 148, -24.8, "A-SBAS" }, { 150, 13, "EGNOS" }, { 158, -53.9, "UK SBAS" },
+	/* the others of QZSS move around this longitude, up to 40 degrees north and south */
+	{ 184, 135, "QZSS" }, { 185, 135, "QZSS" }, { 186, 135, "QZSS" }, { 187, 135, "QZSS" }, { 188, 135, "QZSS" }, { 189, 127, "QZSS" }, { 190, 90.5, "QZSS" },
 };
 const char *kg_sbas_name(int prn)
 {
@@ -92,7 +94,7 @@ static void tables(void)
 void kg_sbas_code(int prn, int8_t c[1023])
 {
 	pthread_once(&once, tables);
-	memcpy(c, code[prn - SBAS_MIN], 1023);
+	memcpy(c, code[kg_sbas_index(prn)], 1023);
 }
 
 /* ---- search ---- */
@@ -123,10 +125,10 @@ bool kg_sbas_find(const uint8_t *raw, uint64_t mask, uint64_t end, int ms, int p
 
 	pthread_once(&once, tables);
 	memset(h, 0, sizeof(*h));
-	if (!e || !x || !zr || prn < SBAS_MIN || prn > SBAS_MAX || 4.0 * end < (ms + 2) * PERIOD)
+	if (!e || !x || !zr || kg_sbas_index(prn) < 0 || 4.0 * end < (ms + 2) * PERIOD)
 		goto out;
-	cr = spec[prn - SBAS_MIN][0];
-	ci = spec[prn - SBAS_MIN][1];
+	cr = spec[kg_sbas_index(prn)][0];
+	ci = spec[kg_sbas_index(prn)][1];
 	for (int k = 0; k < steps; k++) {
 		double F = freq + (k - steps / 2) * FSTEP, len = PERIOD * (1 + F / FREQL1), t0 = 4.0 * end - (ms + 1) * len;
 
@@ -431,7 +433,7 @@ void kg_sbasnav_feed(struct kg_sbasnav *s, const uint8_t *raw, uint64_t mask, ui
 
 		if ((uint64_t)((s->at + len) / 4) + B + 40 > end || s->at < 16)
 			return;
-		x = sums(raw, mask, code[s->prn - SBAS_MIN], s->at, s->phase, f, z);
+		x = sums(raw, mask, code[kg_sbas_index(s->prn)], s->at, s->phase, f, z);
 		if (!s->locked) {
 			s->first[s->n][0] = z[1][0];
 			s->first[s->n][1] = z[1][1];

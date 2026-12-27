@@ -7,7 +7,11 @@
  * SBAS: satellites over the equator that send corrections for the others with the signal of GPS, but codes of their own (120 to 158) and symbols of 2 ms: EGNOS, WAAS, MSAS, GAGAN, SDCM, BDSBAS,
  * KASS, SouthPAN and more. The core only knows symbols of 20 ms, so they are looked for and read in raw samples, like Galileo (gal.h). Times in ticks of the core's clock, 4 per byte.
  */
-enum { SBAS_MIN = 120, SBAS_MAX = 158, SBAS_N = SBAS_MAX - SBAS_MIN + 1 };
+/* And L1S of QZSS (Japan), codes 183 to 191: the same signal, but other messages (SLAS: corrections from stations in Japan; warnings of disasters) */
+enum { SBAS_N = 48 };
+static inline int kg_sbas_prn(int i) { return i < 39 ? 120 + i : 144 + i; }     /* 0 to 47 */
+static inline int kg_sbas_index(int prn) { return prn >= 120 && prn <= 158 ? prn - 120 : prn >= 183 && prn <= 191 ? prn - 144 : -1; }
+static inline bool kg_is_l1s(int prn) { return prn >= 183; }
 const char *kg_sbas_name(int prn);                      /* the system */
 double kg_sbas_longitude(int prn);                      /* about, degrees; > 360: not known */
 double kg_sbas_elevation(int prn, const double *pos, double *az);       /* pos: ECEF; degrees, az may be NULL; 90: not known, so it has to be looked for everywhere */

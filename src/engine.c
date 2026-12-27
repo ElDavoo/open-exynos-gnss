@@ -147,7 +147,7 @@ static double echo(double cn0, double el, int sys)      /* SBAS: often sent with
 	/* Much steeper than noise: behind walls a weak signal often is only the reflection, 15 to 75 m too long at 12 to 18 dB-Hz */
 	double s = 3 + 3 * pow(10, fmax(0, 32 - cn0) / 12) + 1 / sin(fmax(el, 5 * D2R));
 
-	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : sys == SYS_GAL ? 1.2 * s + 3 : sys == SYS_SBS ? 1.5 * s + 5 : s;	/* Galileo: its time is some ns beside that of GPS */
+	return sys == SYS_GLO ? 1.3 * s : sys == SYS_CMP ? 1.2 * s : sys == SYS_GAL ? 1.2 * s + 3 : sys == SYS_SBS ? 1.5 * s + 5 : sys == SYS_IRN ? 1.2 * s + 2 : s;	/* Galileo: its time is some ns beside that of GPS */
 }
 #define ECHO_TIME 20.0
 #define WEAK 20                         /* dB-Hz */
@@ -197,7 +197,7 @@ static bool first_solution(struct kg_engine *e, const obsd_t *obs, int n, unsign
 			double los[3], azel[2] = { 0, 45 * D2R }, r, ion = 0, tro = 0, vi, freq, v, sg;
 
 			res[i] = 0;
-			if (skip >> i & 1 || sys == SYS_SBS || satexclude(obs[i].sat, var[i], svh[i], NULL) || norm(rs + 6 * i, 3) < 1e6 || (r = geodist(rs + 6 * i, x, los)) <= 0)
+			if (skip >> i & 1 || sys == SYS_SBS || sys == SYS_IRN || satexclude(obs[i].sat, var[i], svh[i], NULL) || norm(rs + 6 * i, 3) < 1e6 || (r = geodist(rs + 6 * i, x, los)) <= 0)
 				continue;
 			freq = sat2freq(obs[i].sat, obs[i].code[0], &e->nav.nav);
 			if (near) {
@@ -338,6 +338,7 @@ solve_again:
 		}
 	}
 	e->P[X_G][X_G] += 1; e->P[X_C][X_C] += 1;
+	e->P[X_N][X_N] = SQ(30);                /* NavIC's time beside that of GPS, m */
 	for (int i = 0; i < 3; i++)
 		e->P[X_V + i][X_V + i] = SQ(5);
 	e->P[X_D][X_D] = SQ(1500);              /* 5 ppm */
@@ -385,6 +386,7 @@ static void predict(struct kg_engine *e, double dt)
 	e->P[X_D][X_D] += 0.02 * dt;
 	e->P[X_G][X_G] += 1e-3 * dt;
 	e->P[X_C][X_C] += 1e-3 * dt;
+	e->P[X_N][X_N] += 1e-3 * dt;
 	for (int i = 0; i < KG_SLOTS; i++)
 		if (e->slot[i].sat)
 			scale(e, X_M + i, f);
@@ -471,11 +473,16 @@ static void standing(struct kg_engine *e, double dt)
 static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas **who, int n)
 {
 	double rs[6 * KG_MAXMEAS], dts[2 * KG_MAXMEAS], var[KG_MAXMEAS];
-	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0, strong = 0, corrected;
+	int svh[KG_MAXMEAS], used = 0, seen = 0, wrong = 0, sure = 0, strong = 0, corrected, stations;
+	double prc[KG_MAXMEAS], away = 0;
 	bool sbas[KG_MAXMEAS];
 
 	satposs(obs[0].time, obs, n, &e->nav.nav, EPHOPT_BRDC, rs, dts, var, svh);
-	corrected = kg_sbas_correct(&e->nav, obs, n, e->x, rs, dts, var, sbas);
+	/* one of both: stations in Japan nearby are better than a model for a continent */
+	stations = kg_slas_correct(&e->nav, obs, n, e->x, rs, prc, &away);
+	if (stations)
+		memset(sbas, 0, sizeof(sbas));
+	corrected = stations ? 0 : kg_sbas_correct(&e->nav, obs, n, e->x, rs, dts, var, sbas);
 	e->fix.sbas = 0;
 	for (int i = 0; i < n; i++)
 		strong += obs[i].SNR[0] >= WEAK;
@@ -502,18 +509,22 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 		    beside(range_rate(&obs[i], rs + 6 * i, dts + 2 * i, los, e->x, &e->nav.nav) + dot3(e->x + X_V, los) - e->x[X_D]))
 			continue;
 		seen++;
-		freq = sat2freq(obs[i].sat, obs[i].code[0], &e->nav.nav);
+		freq = sys == SYS_IRN ? FREQL1 : sat2freq(obs[i].sat, obs[i].code[0], &e->nav.nav);     /* RTKLIB does not know NavIC on L1 */
 		if (!kg_sbas_delay(&e->nav, obs[i].time, pos, azel, &ion))
 			ionocorr(obs[i].time, &e->nav.nav, obs[i].sat, pos, azel, IONOOPT_BRDC, &ion, &vi);
 		tropcorr(obs[i].time, &e->nav.nav, pos, azel, TROPOPT_SAAS, &tro, &vt);
 		ion *= SQ(FREQL1 / freq);
+		if (!isnan(prc[i])) {
+			ion = -prc[i];
+			tro = 0;
+		}
 		{
 			double ec = hypot(echo(obs[i].SNR[0], azel[1], sys), e->nav.sigma[obs[i].sat - 1]), dt = e->prev, f = exp(-(dt - e->last) / ECHO_TIME);
 			int sl = find_slot(e, obs[i].sat, dt, SQ(ec)), st = X_M + sl;
 			struct kg_slot *s = &e->slot[sl];
 			double tgd = sys == SYS_GLO ? 0 : e->nav.nav.eph[obs[i].sat - 1].tgd[sys == SYS_GAL];      /* Galileo: the clock of I/NAV is for E1 and E5b */
 			double v = obs[i].P[0] - CLIGHT * tgd - (r + e->x[X_B] - CLIGHT * dts[2 * i] + ion + tro) -
-				   (sys == SYS_GLO ? e->x[X_G] : sys == SYS_CMP ? e->x[X_C] : 0) - e->x[st], range;
+				   (sys == SYS_GLO ? e->x[X_G] : sys == SYS_CMP ? e->x[X_C] : sys == SYS_IRN ? e->x[X_N] : 0) - e->x[st], range;
 
 			e->P[st][st] += SQ(ec) * (1 - f * f);
 			sg = noise(obs[i].SNR[0]);
@@ -524,6 +535,8 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 				h[X_G] = 1;
 			if (sys == SYS_CMP)
 				h[X_C] = 1;
+			if (sys == SYS_IRN)
+				h[X_N] = 1;
 			/*
 			 * Off by whole milliseconds: the time was only assumed, or the core has guessed the edge of a bit wrongly.
 			 * If the satellite itself has told the time, it may also be the filter that is wrong.
@@ -583,7 +596,7 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 		if (!ok)
 			continue;
 		used++;
-		e->fix.sbas += sbas[i] && sys != SYS_SBS;
+		e->fix.sbas += (sbas[i] && sys != SYS_SBS) || !isnan(prc[i]);
 		sure += !!(who[i]->flags & 8) && !e->slot[find_slot(e, obs[i].sat, e->prev, 0)].shift;
 		who[i]->used = true;
 	}

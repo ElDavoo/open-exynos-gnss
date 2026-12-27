@@ -3,6 +3,7 @@
 #include "galnav.h"
 #include "kgnss.h"
 #include "sbas.h"
+#include "navic.h"
 #include <math.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -19,7 +20,7 @@ enum { HEAD = 0xff000, RING = 0x100000, BLOCKS = 1024, SIZE = 1 << 24, LATE = 2,
 struct load { uint32_t size, offset; uint64_t data; };
 #define IOC_LOAD _IO('K', 1)
 #define IOC_READ _IO('K', 4)
-struct entry { int prn; int64_t ms; uint8_t bits[32]; };
+struct entry { int prn; int64_t ms; uint8_t bits[112]; };
 struct kg_follow {
 	pthread_t thread;
 	pthread_mutex_t lock;           /* sat[], new[], page[] */
@@ -31,8 +32,9 @@ struct kg_follow {
 	struct kg_galnav sat[KG_FOLLOW], new[KG_FOLLOW];
 	double cn0[KG_FOLLOW];
 	struct kg_sbasnav geo[KG_GEOS];
-	struct { int prn; double tick, freq; } newgeo[KG_GEOS];
-	struct kg_geo now[KG_GEOS];
+	struct kg_irnnav irn[KG_IRNS];
+	struct { int prn; double tick, freq; } newgeo[KG_GEOS + KG_IRNS];
+	struct kg_geo now[KG_GEOS + KG_IRNS];
 	struct entry page[PAGES];
 	unsigned in, out;
 	double cpu, began;
@@ -77,6 +79,16 @@ static void geo_message(void *arg, int prn, double tick, const uint8_t bits[32])
 	struct kg_follow *f = arg;
 
 	put(f, prn, (int64_t)f->first + (int64_t)floor(tick + 0.5), bits, 32);
+}
+static void irn_message(void *arg, int prn, double tick, const struct kg_irn_frame *m)
+{
+	struct kg_follow *f = arg;
+	uint8_t b[112] = { m->toi >> 8, m->toi };
+
+	memcpy(b + 2, m->orbit, 75);
+	if (m->more)
+		memcpy(b + 77, m->page, 35);
+	put(f, KG_IRN + prn, (int64_t)f->first + (int64_t)floor(tick + 0.5), b, sizeof(b));
 }
 void (*kg_follow_spoil)(void *arg, uint8_t *ring, uint64_t mask, uint64_t from, uint64_t to, uint64_t first);
 void *kg_follow_spoil_arg;
@@ -131,6 +143,13 @@ static void *run(void *arg)
 				f->geo[i].arg = f;
 				kg_sbasnav_start(&f->geo[i], f->newgeo[i].prn, f->newgeo[i].tick, f->newgeo[i].freq);
 				f->newgeo[i].prn = 0;
+			}
+		for (int i = 0; i < KG_IRNS; i++)
+			if (f->newgeo[KG_GEOS + i].prn) {
+				f->irn[i].message = irn_message;
+				f->irn[i].arg = f;
+				kg_irnnav_start(&f->irn[i], f->newgeo[KG_GEOS + i].prn - KG_IRN, f->newgeo[KG_GEOS + i].tick, f->newgeo[KG_GEOS + i].freq);
+				f->newgeo[KG_GEOS + i].prn = 0;
 			}
 		pthread_mutex_unlock(&f->lock);
 		behind = false;
@@ -187,6 +206,37 @@ static void *run(void *arg)
 			f->now[i] = g;
 			pthread_mutex_unlock(&f->lock);
 		}
+		for (int i = 0; i < KG_IRNS; i++) {
+			struct kg_irnnav *s = &f->irn[i];
+			struct kg_geo g = { 0 };
+			uint64_t to = f->end;
+
+			if (!s->prn)
+				continue;
+			if (4.0 * (double)to - s->at > BITE) {
+				to = (uint64_t)((s->at + BITE) / 4);
+				behind = true;
+			}
+			if (4.0 * (double)f->end - s->at > 4.0 * (SIZE - (1 << 20)))
+				s->lost = true;
+			else
+				kg_irnnav_feed(s, f->ring, SIZE - 1, to);
+			if (s->lost) {
+				s->prn = 0;
+			} else if (s->locked) {
+				double at = kg_irnnav_place(s);
+
+				g.prn = KG_IRN + s->prn;
+				g.clock = f->first + (uint64_t)floor(at);
+				g.part = at - floor(at);
+				g.freq = s->freq;
+				g.cn0 = s->cn0;
+				g.ms = s->place * 10;
+			}
+			pthread_mutex_lock(&f->lock);
+			f->now[KG_GEOS + i] = g;
+			pthread_mutex_unlock(&f->lock);
+		}
 		f->cpu = seconds(CLOCK_THREAD_CPUTIME_ID);
 		if (!behind)
 			usleep(30000);
@@ -233,6 +283,9 @@ bool kg_follow_has(const struct kg_follow *f, int prn)
 	for (int i = 0; i < KG_GEOS; i++)
 		if (f->geo[i].prn == prn || f->newgeo[i].prn == prn)
 			return true;
+	for (int i = 0; i < KG_IRNS; i++)
+		if ((prn > KG_IRN && f->irn[i].prn == prn - KG_IRN) || f->newgeo[KG_GEOS + i].prn == prn)
+			return true;
 	return false;
 }
 bool kg_follow_lost(const struct kg_follow *f) { return f->lost; }
@@ -270,8 +323,8 @@ void kg_follow_geo(struct kg_follow *f, int prn, uint64_t clock, double part, do
 	if (clock < f->first || kg_follow_has(f, prn))
 		return;
 	pthread_mutex_lock(&f->lock);
-	for (int i = 0; i < KG_GEOS; i++)
-		if (!f->geo[i].prn && !f->newgeo[i].prn) {
+	for (int i = prn > KG_IRN ? KG_GEOS : 0; i < (prn > KG_IRN ? KG_GEOS + KG_IRNS : KG_GEOS); i++)
+		if (!(i < KG_GEOS ? f->geo[i].prn : f->irn[i - KG_GEOS].prn) && !f->newgeo[i].prn) {
 			f->newgeo[i].tick = (double)(clock - f->first) + part;
 			f->newgeo[i].freq = freq;
 			f->newgeo[i].prn = prn;
@@ -279,18 +332,18 @@ void kg_follow_geo(struct kg_follow *f, int prn, uint64_t clock, double part, do
 		}
 	pthread_mutex_unlock(&f->lock);
 }
-int kg_follow_geos(struct kg_follow *f, struct kg_geo out[KG_GEOS])
+int kg_follow_geos(struct kg_follow *f, struct kg_geo out[KG_GEOS + KG_IRNS])
 {
 	int n = 0;
 
 	pthread_mutex_lock(&f->lock);
-	for (int i = 0; i < KG_GEOS; i++)
+	for (int i = 0; i < KG_GEOS + KG_IRNS; i++)
 		if (f->now[i].prn)
 			out[n++] = f->now[i];
 	pthread_mutex_unlock(&f->lock);
 	return n;
 }
-bool kg_follow_page(struct kg_follow *f, int *prn, int64_t *ms, uint8_t bits[32])
+bool kg_follow_page(struct kg_follow *f, int *prn, int64_t *ms, uint8_t bits[112])
 {
 	bool r;
 
@@ -301,7 +354,7 @@ bool kg_follow_page(struct kg_follow *f, int *prn, int64_t *ms, uint8_t bits[32]
 
 		*prn = e->prn;
 		*ms = e->ms;
-		memcpy(bits, e->bits, 32);
+		memcpy(bits, e->bits, 112);
 	}
 	pthread_mutex_unlock(&f->lock);
 	return r;
@@ -317,5 +370,8 @@ int kg_follow_text(struct kg_follow *f, char *b, size_t n)
 	for (int i = 0; i < KG_GEOS && o < (int)n - 50; i++)
 		if (f->geo[i].prn)
 			o += snprintf(b + o, n - o, " S%d %.1f dB-Hz %u+%u messages", f->geo[i].prn, f->geo[i].cn0, f->geo[i].good, f->geo[i].bad);
+	for (int i = 0; i < KG_IRNS && o < (int)n - 50; i++)
+		if (f->irn[i].prn)
+			o += snprintf(b + o, n - o, " I%02d %.1f dB-Hz %u+%u frames", f->irn[i].prn, f->irn[i].cn0, f->irn[i].good, f->irn[i].bad);
 	return o;
 }

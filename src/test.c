@@ -124,23 +124,26 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 	memset(b, 0, 0x15d4);
 	put(b, 0x15d0, 2);
 	put(b + 4, clock, 8);
-	for (int sat = 1; sat <= MAXSAT && n < 24; sat++) {
+	for (int sat = 1; sat <= MAXSAT; sat++) {
 		uint8_t *r = b + 16 + 116 * n;
 		struct kg_view v;
 		int sys = satsys(sat, NULL);
 		double s, ms, r1, p2[3], f;
+
+		if (n >= (sys == SYS_IRN ? 40 : 24))
+			continue;
 		struct kg_view v2;
 
-		if (!(sys & (SYS_GPS | SYS_GLO | SYS_CMP | SYS_QZS)) || !kg_look(orbits, sat, t, p, &v) || v.el < 10)
+		if (!(sys & (SYS_GPS | SYS_GLO | SYS_CMP | SYS_QZS | SYS_IRN)) || !kg_look(orbits, sat, t, p, &v) || v.el < 10)
 			continue;
-		if (!kg_to_core(&orbits->nav, v.num))
+		if (!kg_to_core(&orbits->nav, v.num) && sys != SYS_IRN)
 			continue;
 		for (int k = 0; k < 3; k++)
 			p2[k] = p[k] + vel[k];
 		f = sys == SYS_GLO ? FREQ1_GLO + DFRQ1_GLO * (v.num - 77) : sys == SYS_CMP ? FREQ1_CMP : FREQL1;
 		kg_look(orbits, sat, t, p2, &v2);
 		r1 = -(v2.delay - v.delay) * f;                 /* Doppler by the own movement */
-		s = time2gpst(t, NULL) - v.delay - (gauss() * noise + (sys == SYS_GLO ? 52 : sys == SYS_CMP ? -12 : 0)) / CLIGHT;
+		s = time2gpst(t, NULL) - v.delay - (gauss() * noise + (sys == SYS_GLO ? 52 : sys == SYS_CMP ? -12 : sys == SYS_IRN ? 20 : 0)) / CLIGHT;
 		if (n == wrong)
 			s += 0.02;
 		s += assumed;
@@ -151,7 +154,7 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 		{
 			double back = (s - ms / 1000) * KG_TICK * (1 + ppm * 1e-6), whole = floor(back) + 1, frac = whole - back;
 
-			r[0] = kg_to_core(&orbits->nav, v.num);
+			r[0] = sys == SYS_IRN ? v.num : kg_to_core(&orbits->nav, v.num);
 			put(r + 2, assumed ? 0x25 : 0x2d, 2);
 			put(r + 4, clock - (uint64_t)whole, 4);
 			put(r + 8, (uint32_t)(frac * 128), 4);
@@ -166,6 +169,7 @@ static size_t measure(const struct kg_engine *orbits, gtime_t t, const double *p
 	return 16 + 116 * n;
 }
 
+#include "../test/irn-encode.h"
 static bool ours = true;                 /* which firmware is simulated */
 static void session(const char *name, const char *rnx, gtime_t t, double lat, double lon, double alt, double speed, double noise, int wrong, bool hint, double assumed)
 {
@@ -298,6 +302,164 @@ static double sbas(const char *rnx, gtime_t t, bool with)
 	return err;
 }
 
+/* ---- QZSS L1S: the clocks of all satellites are wrong, and stations in Japan tell by how much the distances are ---- */
+static void slas(const char *rnx, gtime_t t)
+{
+	double err[2] = { 0 };
+
+	for (int with = 0; with < 2; with++) {
+		static struct kg_engine e, truth;
+		double p[3], q[3], pos[3] = { 35.7 * D2R, 139.7 * D2R, 60 }, gpos[3] = { 36.58 * D2R, 140.55 * D2R, 150 }, v[3] = { 0 };
+		uint8_t b[0x15d4], m[32];
+		int sats[23], n = 0, used = 0;
+
+		srand(5);
+		kg_engine_init(&e);
+		kg_engine_init(&truth);
+		e.nav.ours = truth.nav.ours = true;
+		kg_orbits_load(&e.nav, rnx, t);
+		kg_orbits_load(&truth.nav, rnx, t);
+		memset(e.nav.sigma, 0, sizeof(e.nav.sigma));
+		pos2ecef(pos, p);
+		pos2ecef(gpos, q);
+		for (int sat = 1; sat <= MAXSAT; sat++) {
+			int sys = satsys(sat, NULL);
+			struct kg_view w;
+
+			if (!(sys & (SYS_GPS | SYS_QZS)) || !truth.nav.nav.eph[sat - 1].sat)
+				continue;
+			truth.nav.nav.eph[sat - 1].f0 += (rand() % 200 - 100) * 0.12 / CLIGHT;
+			if (kg_look(&truth, sat, t, q, &w) && w.el > 8 && n < 14)
+				sats[n++] = sat;
+		}
+		kg_set_position(&e, 35.7, 139.7, 0, 100e3);
+		kg_set_time(&e, 1000, t);
+		for (int i = 0; i < 120; i++) {
+			gtime_t now = timeadd(t, i);
+			size_t len = measure(&truth, now, p, v, 1000 + (uint64_t)(i * KG_TICK), 0, 0.5, -1, 0, b);
+
+			memset(m, 0, 32);
+			if (with && i % 5 == 0) {
+				field(m, 8, 6, 48); field(m, 14, 2, 1);
+				for (int k = 0; k < n; k++) {
+					int prn, sys = satsys(sats[k], &prn);
+
+					field(m, 16 + (sys == SYS_GPS ? prn - 1 : prn - 129), 1, 1);
+				}
+			} else if (with && i % 5 == 1) {
+				field(m, 8, 6, 49); field(m, 14, 2, 2); field(m, 223, 2, 1);
+				for (int k = 0; k < n; k++) {
+					field(m, 16 + k, 1, 1);
+					field(m, 39 + 8 * k, 8, e.nav.nav.eph[sats[k] - 1].iode & 255);
+				}
+			} else if (with && i % 5 == 2) {
+				/* the numbers of the satellites are in ascending order, GPS first */
+				field(m, 8, 6, 50); field(m, 14, 2, 1); field(m, 16, 2, 2); field(m, 18, 6, 3);
+				for (int k = 0; k < n; k++) {
+					struct kg_view w, u;
+					double az[2], los[3], rs[6], dts[2], var, ion = 0, tro = 0;
+
+					kg_look(&truth, sats[k], now, q, &w);
+					kg_look(&e, sats[k], now, q, &u);
+					eph2pos(timeadd(now, -0.075), &e.nav.nav.eph[sats[k] - 1], rs, dts, &var);
+					geodist(rs, q, los);
+					satazel(gpos, los, az);
+					ionocorr(now, &e.nav.nav, sats[k], gpos, az, IONOOPT_BRDC, &ion, &var);
+					tropcorr(now, &e.nav.nav, gpos, az, TROPOPT_SAAS, &tro, &var);
+					field(m, 25 + k, 1, 1);
+					/* measure() has no air: so the station does not see any, but we would subtract it. 9 m: the station's clock */
+					field(m, 48 + 12 * k, 12, (int)lround((-(w.delay - u.delay) * CLIGHT + 9) / 0.04));
+				}
+			}
+			if (with && i % 5 < 3)
+				kg_sbas_message(&e.nav, 189, now, m);
+			if (kg_engine_epoch(&e, b, len) && i > 80) {
+				double d[3];
+
+				for (int k = 0; k < 3; k++)
+					d[k] = e.x[k] - p[k];
+				err[with] = fmax(err[with], norm(d, 3));
+				used = fmax(used, e.fix.sbas);
+			}
+		}
+		CHECK(with ? used >= 5 : !used, "SLAS: %d satellites corrected", used);
+		kg_engine_free(&e);
+		kg_engine_free(&truth);
+	}
+	printf("QZSS L1S (SLAS), wrong clocks: worst error %.1f m without, %.1f m with it\n", err[0], err[1]);
+	CHECK(err[1] < err[0] / 2, "SLAS does not help");
+}
+/* ---- NavIC: a frame made and read again, with errors; and two satellites in the position ---- */
+static void navic(const char *rnx, gtime_t t)
+{
+	static struct kg_engine e, truth;
+	double tow, p[3], pos[3] = { 13 * D2R, 77.6 * D2R, 900 }, v[3] = { 0 }, d[3];
+	int week, used = 0, ok = 0;
+	uint8_t b[0x15d4];
+
+	kg_engine_init(&e);
+	kg_engine_init(&truth);
+	e.nav.ours = truth.nav.ours = true;
+	kg_orbits_load(&e.nav, rnx, t);
+	kg_orbits_load(&truth.nav, rnx, t);
+	tow = floor(time2gpst(t, &week) / 18) * 18;
+	for (int prn = 10; prn <= 12; prn += 2) {
+		eph_t o = { .sat = satno(SYS_IRN, prn), .iode = prn, .A = 42164200.0 + 1234.5, .e = 0.0012, .i0 = (prn == 10 ? 4 : 28) * D2R, .OMG0 = 1.1 * prn, .omg = -0.7, .M0 = 2.2, .deln = 3e-10, .OMGd = -4e-9,
+			.idot = 1e-11, .crc = 100, .crs = -50, .cuc = 1e-6, .cus = 2e-6, .cic = 1e-8, .cis = -3e-8, .f0 = 1.2e-5, .f1 = -3e-12, .tgd = { -2e-9 }, .week = week, .fit = 2 };
+		uint8_t sf2[76], sf3[32] = { 0 }, sym[1800];
+		float s[1800];
+		struct kg_irn_frame f;
+		double rs[3], rt[3], dts, dtt, var;
+		struct kg_view w;
+
+		/* somewhere above India: turn the orbit until it is */
+		o.toes = floor(tow / 7200) * 7200;
+		o.toe = o.toc = gpst2time(week, o.toes);
+		for (int k = 0; k < 36; k++) {
+			truth.nav.nav.eph[o.sat - 1] = o;
+			pos2ecef(pos, p);
+			if (kg_look(&truth, o.sat, t, p, &w) && w.el > 45)
+				break;
+			o.OMG0 += 10 * D2R;
+		}
+		o.OMG0 = remainder(o.OMG0, 2 * PI);
+		truth.nav.nav.eph[o.sat - 1] = o;
+		irn_orbit(&o, prn, tow, week, sf2);
+		sf3[0] = 17 << 2;
+		irn_encode((int)(fmod(tow, 7200) / 18) + 1, sf2, sf3, sym);
+		for (int i = 0; i < 1800; i++)
+			s[i] = (sym[i] ? -1 : 1) + 0.75 * gauss();      /* about every 11th is wrong */
+		CHECK(kg_irn_frame(s, &f) && f.more && f.page[0] >> 2 == 17, "frame of NavIC");
+		CHECK(kg_irn_orbit(&e.nav, prn, gpst2time(week, tow), f.toi, f.orbit) == o.sat, "orbit of NavIC");
+		CHECK(!kg_irn_orbit(&e.nav, prn, gpst2time(week, tow + 18), f.toi, f.orbit), "orbit of NavIC with a wrong time");
+		eph2pos(t, &o, rs, &dts, &var);
+		eph2pos(t, &e.nav.nav.eph[o.sat - 1], rt, &dtt, &var);
+		for (int i = 0; i < 3; i++)
+			d[i] = rs[i] - rt[i];
+		CHECK(norm(d, 3) < 0.1 && fabs(dts - dtt) < 1e-10, "orbit of I%02d %.2f m wrong", prn, norm(d, 3));
+		printf("frame of I%02d: %d wrong symbols corrected, orbit %.3f m, clock %.3f ns\n", prn, f.errors, norm(d, 3), fabs(dts - dtt) * 1e9);
+		s[700] = s[701] = 9;
+		for (int i = 100; i < 700; i++)
+			s[i] = gauss();
+		CHECK(!kg_irn_frame(s, &f), "a broken frame of NavIC passes");
+	}
+	kg_set_position(&e, 13, 77.6, 0, 100e3);
+	kg_set_time(&e, 1000, t);
+	for (int i = 0; i < 60; i++) {
+		size_t len = measure(&truth, timeadd(t, i), p, v, 1000 + (uint64_t)(i * KG_TICK), 0, 2, -1, 0, b);
+
+		ok += kg_engine_epoch(&e, b, len);
+		for (int k = 0; k < e.nmeas; k++)
+			used += kg_is_irn(e.meas[k].num) && e.meas[k].used;
+	}
+	for (int k = 0; k < 3; k++)
+		d[k] = e.x[k] - p[k];
+	printf("NavIC in Bangalore: %.1f satellites used, error %.1f m, its time %.1f m beside GPS (20 is right)\n", used / 60.0, norm(d, 3), -e.x[X_N]);
+	CHECK(used > 80 && ok > 50 && norm(d, 3) < 15, "NavIC not used");
+	kg_engine_free(&e);
+	kg_engine_free(&truth);
+}
+
 int main(int argc, char **argv)
 {
 	gtime_t t;
@@ -319,6 +481,8 @@ int main(int argc, char **argv)
 	message(argv[1], satno(SYS_GPS, 10), 10, true, t);
 	message(argv[1], satno(SYS_QZS, 199), 217, true, t);
 	message(argv[1], satno(SYS_QZS, 194), 194, false, t);
+	slas(argv[1], t);
+	navic(argv[1], t);
 	{
 		double pos[3] = { 45 * D2R, 13 * D2R, 0 }, p[3], az, el;
 

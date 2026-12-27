@@ -5,6 +5,7 @@
 #include "follow.h"
 #include "osnma.h"
 #include "sbas.h"
+#include "navic.h"
 #include <pthread.h>
 #include <stdio.h>
 
@@ -21,13 +22,13 @@ struct kg_galileo {
 	uint8_t found[16 + 116 * 36];   /* the result, as in a 0x49 message */
 	bool fresh;
 	/* SBAS: some of the satellites in each job, those that were found every time. Seen twice at the same place of the code: 'sure' */
-	struct { double seen, cn0, part, freq; uint64_t clock; bool sure, fresh; } geo[SBAS_N];
+	struct { double seen, cn0, part, freq; uint64_t clock; bool sure, fresh; } geo[SBAS_N + IRN_N];     /* the last ones: NavIC */
 	struct kg_geo_search {
 		uint8_t *raw;
 		uint64_t end, first;
-		double time, cpu, freq[4];
+		double time, cpu, freq[4], irn_tried;
 		int state, n, prn[4], steps[4];
-		unsigned turn, likely, other, rounds, searches;
+		unsigned turn, likely, other, rounds, searches, irn;
 		bool found[4];
 		struct kg_sbas_hit hit[4];
 	} search;

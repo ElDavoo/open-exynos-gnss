@@ -7,7 +7,7 @@ The core (`K140`, firmware `K140_TRK_RAM_4.0.28.a2`, device `/dev/gnss_ipc`) onl
 | | Samsung's files | This project |
 |---|---|---|
 | Programs | `gpsd` 4.8 MB, `gps.default.so` 240 KB, both closed | `gps.default.so` 635 KB, open; no daemon |
-| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and with the open firmware **Galileo** and **SBAS** (EGNOS, WAAS, MSAS, GAGAN and all others; [not yet received on the tablet](#sbas-egnos-waas-msas-gagan-)) |
+| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and with the open firmware **Galileo**, **SBAS** (EGNOS, WAAS, MSAS, GAGAN and all others), **QZSS** (L1 C/A and L1S) and **NavIC L1**. [The last three only in recordings and simulations so far](#sbas-egnos-waas-msas-gagan-), not on the tablet |
 | Forged satellites | not noticed | Galileo's signatures (**OSNMA**) are checked on the device; a satellite with a wrong one is not used |
 | Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received, without a network; or, if assisted GPS is switched on in Android, current ones from a SUPL server |
 | Position | closed | Kalman filter on top of [RTKLIB](https://github.com/rtklibexplorer/RTKLIB) |
@@ -46,7 +46,7 @@ Not tested or missing:
 - Heights can be wrong by 40 m at a window, where most satellites are on one side
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
 - QZSS (Japan and its neighbours) is written, but was never received: no such satellite can be seen from Europe. Tested are only the codes (calculated in two ways), the messages (packed and read again) and a simulated position in Tokyo
-- SBAS on the tablet itself: nothing of these satellites arrived where it was until now. The software is tested with recordings of others and by simulation, see [below](#sbas-egnos-waas-msas-gagan-)
+- SBAS, QZSS L1S and NavIC on the tablet itself: nothing of these satellites arrived where it was until now, and L1S and NavIC's NVS-01 stand below Italy's horizon. The software is tested with recordings of others and by simulation, see [below](#sbas-egnos-waas-msas-gagan-)
 
 ## Devices with this chip
 
@@ -65,13 +65,40 @@ Satellites that stand still above the equator and send corrections for GPS: orbi
 
 | Tested | Result |
 |---|---|
-| A real signal: [recording of the CTTC in Barcelona](https://gnss-sdr.org/my-first-fix/) of 2013, made into samples of this receiver (`test/sbas-file.c`) | EGNOS 120 found at 39 dB-Hz, 52 of 52 messages in 55 s right |
+| A real signal: [recording of the CTTC in Barcelona](https://gnss-sdr.org/my-first-fix/) of 2013, made into samples of this receiver (`test/l1-file.c`) | EGNOS 120 found at 39 dB-Hz, 52 of 52 messages in 55 s right |
 | Real messages: MSAS on 21 January 2011 (log of a Furuno GW-10, from RTKLIB) with the GPS orbits of that hour (`test/sbas-real.c`) | 160 messages right. Orbits and clocks change by up to 13 m, but in the distance only 0.1 to 0.7 m are left, as it has to be |
 | Simulated samples of this receiver (`test/sbas.c`) | all 39 codes found at 32 dB-Hz, none taken for its neighbour, every message right; at 27 dB-Hz 12 messages in 16 s, all right; distance within 1 to 6 m |
 | On the tablet: an artificial satellite of 36 dB-Hz, mixed into the live samples (`test/fake-sbas.h`) | found, confirmed 23 s later, followed, 87 of 87 messages right in 87 s; GPSTest shows S123. Each search takes 1.2 s of processor time, at low priority |
 | Simulated position with wrong GPS clocks that only the messages know (`make test`) | four runs: worst error 11.7, 2.5, 4.5 and 23.1 m without, 4.5, 2.9, 3.0 and 5.4 m with SBAS |
 
 If you receive one: `logcat -s kgnss` shows `SBAS: S123 34.5`, and a report is very welcome.
+
+## QZSS L1S: corrections and warnings for Japan
+
+The satellites of QZSS send a second signal on L1 that is built like SBAS, with codes 183 to 191 ([IS-QZSS-L1S](https://qzss.go.jp/en/technical/ps-is-qzss/ps-is-qzss.html)). It is received in the same way. Different is what it says:
+
+- **SLAS**: 13 ground stations from Hokkaido to Ishigaki measure how wrong the distance to each satellite of GPS and QZSS is at their place. With the nearest station's numbers the position needs no model of the air. Used up to 60 s after they were sent, instead of SBAS
+- **Warnings** of earthquakes, tsunamis and so on (DC Report, messages 43 and 44) go to apps as raw messages, as Android has it for SBAS
+
+| Tested | Result |
+|---|---|
+| Real signals: [recording of T. Takasu](https://gpspp.sakura.ne.jp/pocketsdr/), Tokyo, 27 March 2025, its L1 channel made into samples of this receiver (`test/l1-file.c`) | L1S 184, 185, 186 and 189 followed at 32 to 45 dB-Hz, and MSAS 129 and 137; each 33 of 33 messages right |
+| What the messages say (`test/sbas-real.c`) | corrections of 13 stations for 7 to 10 satellites each. Beside the broadcast orbits and models of the air of that hour 1.5 to 4.3 m are left on average, at one station 6.5 m: that is about what the models are wrong |
+| Simulated position with wrong clocks (`make test`) | worst error 13.2 m without, 4.2 m with SLAS |
+
+## NavIC (IRNSS) on L1
+
+The Indian satellites from NVS-01 (2023) on send a civil signal on 1575.42 MHz ([ISRO-NAVIC-ICD-SPS-L1-1.0](https://www.isro.gov.in/media_isro/pdf/SateliteNavigation/NavIC_SPS_ICD_L1_final.pdf)). The older ones only send on L5 and in the S band, which this radio cannot receive. So today this adds one or two satellites, visible from Asia, the Indian Ocean, Australia and the east of Africa.
+
+- Codes for all 14 numbers; the pilot is followed, its second code gives the place within 18 s; the messages come from the other half of the signal (BCH, interleaver, LDPC decoder of [PocketSDR](https://github.com/tomojitakasu/PocketSDR), checksum) (`src/navic.c`)
+- The orbit counts for the position, with the difference between NavIC's and GPS' time as one more unknown. Apps get the raw measurements and messages (IRNSS, type IRN L1), NMEA has `$GIGSV`
+- The document leaves open in which direction the interleaver works: the symbols are written by rows of 46 and sent by columns of 38. This was decided by the checksum of a real frame
+
+| Tested | Result |
+|---|---|
+| A real signal: NVS-01 (I10) in the same recording from Tokyo | found at 107 σ, no other of the 14 codes above 6.8 σ (limit 8.5); followed at 40 dB-Hz; the one whole frame in it is right, without a wrong symbol. Its orbit is 0.21 m and its clock less than 0.01 m beside the one that was published for L5 |
+| Simulated samples of this receiver (`test/navic.c`) | found and followed at 28 dB-Hz, 98 % of the symbols right; at 26 dB-Hz 92 %, still enough for the decoder |
+| Simulated frames with noise, and a position in Bangalore (`make test`) | about 100 wrong symbols of 1200 corrected; both satellites used |
 
 ## Galileo's signature (OSNMA)
 
@@ -153,6 +180,6 @@ On the device: `gps.default.so` goes to `/vendor/lib64/hw/`, the firmware to `/v
 
 ## Licence
 
-MIT. RTKLIB (submodule) is BSD-2-Clause, the Android headers in `third_party/android` are Apache-2.0.
+MIT. RTKLIB (submodule) and the LDPC decoder of PocketSDR (`third_party/PocketSDR`) are BSD-2-Clause, the Android headers in `third_party/android` are Apache-2.0.
 
 This is interoperability work, not connected to Samsung. It was written with the help of an LLM (Claude), from recordings on the author's own tablet.
