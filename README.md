@@ -67,11 +67,12 @@ Anybody with a cheap transmitter can pretend to be a satellite. Galileo signs it
 | the same with one bit of an orbit changed under a right checksum | 142 of 142 checks wrong |
 | live at a window, 27 December 2026 | root key after 6.5 minutes, 6 signatures of it, 4 keys and 25 tags right, none wrong |
 | these pages again with one satellite forged | all 9 checks of E34 wrong, or 4 of E05; the others stay right |
+| live on the tablet, one bit of every received orbit changed before the check (`kgnss -F 99`) | E15 after 6 minutes and E05 half a minute later: "WRONG SIGNATURE, not used any more" |
 | pages lost by weak signals (1 h of a test vector) | 0 / 10 / 20 / 40 / 60 % lost: 11303 / 8765 / 6748 / 3164 / 1091 tags |
 
 What it needs and what it cannot do:
 
-- About 23 dB-Hz. Below that the pages have errors, and a satellite counts as *not checked*, not as forged. The first time the root key needs up to ten minutes; later it is known (`osnma.bin`), and about a minute is enough.
+- About 23 dB-Hz. Below that the pages have errors, and a satellite counts as *not checked*, not as forged. The first time the root key needs up to ten minutes; later it is known (`osnma.bin`), and one to two minutes are enough if the satellites in view send signatures: not all of them do all the time.
 - 13 % of one Cortex-A53 at 1.6 GHz for each satellite and 4 % for the stream. So without a pause only while an app reads navigation messages; else at most four minutes twice per hour.
 - GPS, GLONASS and BeiDou do not sign anything. They can only be compared with the others.
 - A recorded signal that is sent again a little later has right signatures. That is only noticed if the clock of the system is right.
