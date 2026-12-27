@@ -1,21 +1,24 @@
 diff --git a/configs/init/ueventd.gtaxlwifi.rc b/configs/init/ueventd.gtaxlwifi.rc
-index 3878099..2ec1d54 100644
+index 3878099..8d822ae 100644
 --- a/configs/init/ueventd.gtaxlwifi.rc
 +++ b/configs/init/ueventd.gtaxlwifi.rc
-@@ -15,6 +15,8 @@ parallel_ueventd_main_loop enabled
+@@ -15,6 +15,11 @@ parallel_ueventd_main_loop enabled
  
  # GPS power, written by gpsd through /data/vendor/gps/nstdby
  /sys/devices/platform/gps/rfkill/rfkill*	state	0660	gps	system
 +# SM-T585: GNSS core of the Exynos 7870
 +/dev/gnss_ipc	0660	system	system
++# and the ports of its LTE modem
++/dev/wwan0sipc0	0660	radio	radio
++/dev/wwan0sipcrfs0	0660	radio	radio
  
  # Camera flash
  /sys/devices/platform/soc@0/13870000.i2c/i2c-4/4-0049/sm5703-flash.*/leds/white:flash	brightness	0664	cameraserver	camera
 diff --git a/hal/gnss/Gnss.cpp b/hal/gnss/Gnss.cpp
-index bd14f70..b09835a 100644
+index bd14f70..0abcd58 100644
 --- a/hal/gnss/Gnss.cpp
 +++ b/hal/gnss/Gnss.cpp
-@@ -27,10 +27,34 @@ constexpr int64_t kGpsWeekRolloverMs = 1554595182000LL;
+@@ -27,10 +27,37 @@ constexpr int64_t kGpsWeekRolloverMs = 1554595182000LL;
  constexpr int64_t k1024WeeksMs = 1024LL * 7 * 24 * 60 * 60 * 1000;
  
  // gps.h and IGnssCallback capability bits match. Declare only what is
@@ -29,6 +32,9 @@ index bd14f70..b09835a 100644
 +// It also has raw measurements and navigation messages.
 +constexpr uint32_t kOpenLibraryCapabilities =
 +        GPS_CAPABILITY_MSB | GPS_CAPABILITY_MEASUREMENTS | GPS_CAPABILITY_NAV_MESSAGES;
++
++// Not in gps.h: what the interface of today can say about it
++constexpr int32_t kOpenLibraryExtra = IGnssCallback::CAPABILITY_ACCUMULATED_DELTA_RANGE;
 +
 +bool sOpenLibrary = false;
 +
@@ -51,7 +57,7 @@ index bd14f70..b09835a 100644
  ndk::ScopedAStatus unsupported() {
      return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
  }
-@@ -126,7 +150,9 @@ int32_t Gnss::sYearOfHw = 0;
+@@ -126,13 +153,34 @@ int32_t Gnss::sYearOfHw = 0;
  bool Gnss::sSvStatusEnabled = false;
  bool Gnss::sNmeaEnabled = false;
  
@@ -62,16 +68,43 @@ index bd14f70..b09835a 100644
  
  std::shared_ptr<IGnssCallback> Gnss::callback() {
      std::lock_guard<std::mutex> lock(sMutex);
-@@ -142,7 +168,7 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
+     return sCallback;
+ }
+ 
++// The signals the radio receives: one of each system
++static void reportSignals(const std::shared_ptr<IGnssCallback>& cb) {
++    if (!sOpenLibrary) return;
++    const auto signal = [](GnssConstellationType constellation, double frequency,
++                           const char* code) {
++        GnssSignalType s;
++        s.constellation = constellation;
++        s.carrierFrequencyHz = frequency;
++        s.codeType = code;
++        return s;
++    };
++    cb->gnssSetSignalTypeCapabilitiesCb({
++            signal(GnssConstellationType::GPS, 1575.42e6, GnssSignalType::CODE_TYPE_C),
++            signal(GnssConstellationType::GLONASS, 1602e6, GnssSignalType::CODE_TYPE_C),
++            signal(GnssConstellationType::BEIDOU, 1561.098e6, GnssSignalType::CODE_TYPE_I),
++            signal(GnssConstellationType::GALILEO, 1575.42e6, GnssSignalType::CODE_TYPE_C),
++    });
++}
++
+ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
+     int32_t capabilities, year;
+     {
+@@ -141,8 +189,9 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
+         year = sYearOfHw;
      }
      cb->gnssSetCapabilitiesCb(capabilities);
++    reportSignals(cb);
      if (year != 0) {
 -        cb->gnssSetSystemInfoCb({.yearOfHw = year, .name = "Broadcom BCM4752"});
 +        cb->gnssSetSystemInfoCb({.yearOfHw = year, .name = chipName()});
      }
  }
  
-@@ -283,8 +309,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssConfiguration(std::shared_ptr<IGnssConf
+@@ -283,8 +332,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssConfiguration(std::shared_ptr<IGnssConf
      return unsupported();
  }
  ndk::ScopedAStatus Gnss::getExtensionGnssMeasurement(
@@ -91,7 +124,7 @@ index bd14f70..b09835a 100644
  }
  ndk::ScopedAStatus Gnss::getExtensionGnssPowerIndication(
          std::shared_ptr<IGnssPowerIndication>*) {
-@@ -297,8 +332,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>
+@@ -297,8 +355,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>
      return unsupported();
  }
  ndk::ScopedAStatus Gnss::getExtensionGnssNavigationMessage(
@@ -111,7 +144,7 @@ index bd14f70..b09835a 100644
  }
  ndk::ScopedAStatus Gnss::getExtensionAGnss(std::shared_ptr<IAGnss>*) {
      return unsupported();
-@@ -337,6 +381,9 @@ void Gnss::locationCb(GpsLocation* location) {
+@@ -337,6 +404,9 @@ void Gnss::locationCb(GpsLocation* location) {
          timestampMs += k1024WeeksMs;
      }
  
@@ -121,7 +154,7 @@ index bd14f70..b09835a 100644
      GnssLocation out = {
              // GPS_LOCATION_HAS_* and GnssLocation::HAS_* match
              .gnssLocationFlags = location->flags,
-@@ -346,6 +393,9 @@ void Gnss::locationCb(GpsLocation* location) {
+@@ -346,6 +416,9 @@ void Gnss::locationCb(GpsLocation* location) {
              .speedMetersPerSec = location->speed,
              .bearingDegrees = location->bearing,
              .horizontalAccuracyMeters = location->accuracy,
@@ -131,7 +164,7 @@ index bd14f70..b09835a 100644
              .timestampMillis = timestampMs,
              .elapsedRealtime =
                      {
-@@ -397,6 +447,29 @@ void Gnss::svStatusCb(GpsSvStatus* svStatus) {
+@@ -397,6 +470,29 @@ void Gnss::svStatusCb(GpsSvStatus* svStatus) {
      cb->gnssSvStatusCb(list);
  }
  
@@ -161,7 +194,7 @@ index bd14f70..b09835a 100644
  void Gnss::gnssSvStatusCb(GnssSvStatus* svStatus) {
      std::shared_ptr<IGnssCallback> cb;
      {
-@@ -410,14 +483,24 @@ void Gnss::gnssSvStatusCb(GnssSvStatus* svStatus) {
+@@ -410,14 +506,24 @@ void Gnss::gnssSvStatusCb(GnssSvStatus* svStatus) {
      int n = std::min(svStatus->num_svs, static_cast<int>(GNSS_MAX_SVS));
      for (int i = 0; i < n; i++) {
          const ::GnssSvInfo& in = svStatus->gnss_sv_list[i];
@@ -187,7 +220,7 @@ index bd14f70..b09835a 100644
          });
      }
      cb->gnssSvStatusCb(list);
-@@ -435,15 +518,16 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
+@@ -435,15 +541,19 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
  }
  
  void Gnss::setCapabilitiesCb(uint32_t capabilities) {
@@ -196,18 +229,21 @@ index bd14f70..b09835a 100644
      {
          std::lock_guard<std::mutex> lock(sMutex);
 -        sCapabilities = static_cast<int32_t>(capabilities & kCapabilitiesMask);
-+        sCapabilities = static_cast<int32_t>(capabilities & mask);
++        sCapabilities = static_cast<int32_t>(capabilities & mask) |
++                        (sOpenLibrary ? kOpenLibraryExtra : 0);
          cb = sCallback;
      }
      LOG(INFO) << "legacy capabilities 0x" << std::hex << capabilities << ", declared 0x"
 -              << (capabilities & kCapabilitiesMask);
 -    if (cb != nullptr) cb->gnssSetCapabilitiesCb(capabilities & kCapabilitiesMask);
 +              << (capabilities & mask);
-+    if (cb != nullptr) cb->gnssSetCapabilitiesCb(capabilities & mask);
++    if (cb == nullptr) return;
++    cb->gnssSetCapabilitiesCb(sCapabilities);
++    reportSignals(cb);
  }
  
  void Gnss::acquireWakelockCb() {
-@@ -550,8 +634,203 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
+@@ -550,8 +660,203 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
          cb = sCallback;
      }
      if (cb != nullptr) {
