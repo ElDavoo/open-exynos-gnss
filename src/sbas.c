@@ -22,12 +22,12 @@ enum { BYTES = 4092, B = 64 };
 /* IS-GPS-200, table 3-IIa: the delay of G2 for the codes 120 to 158 */
 static const uint16_t delay[SBAS_N] = { 145, 175, 52, 21, 237, 235, 886, 657, 634, 762, 355, 1012, 176, 603, 130, 359, 595, 68, 386, 797, 456, 499, 883, 307, 127, 211, 121, 118, 163, 628, 853, 484, 289,
 	811, 202, 1021, 463, 568, 904 };
-/* Where they are said to stand. They are moved now and then: this only decides which ones are looked for first */
-static const struct { int16_t prn, lon; const char *name; } known[] = {
-	{ 120, 999, "EGNOS" }, { 121, -5, "EGNOS" }, { 122, 143, "SouthPAN" }, { 123, 31, "EGNOS" }, { 124, 999, "EGNOS" }, { 125, -16, "SDCM" }, { 126, 999, "EGNOS" }, { 127, 55, "GAGAN" },
-	{ 128, 83, "GAGAN" }, { 129, 127, "MSAS" }, { 130, 80, "BDSBAS" }, { 131, -117, "WAAS" }, { 132, 93, "GAGAN" }, { 133, -129, "WAAS" }, { 134, 91, "KASS" }, { 135, -125, "WAAS" },
-	{ 136, 5, "EGNOS" }, { 137, 127, "MSAS" }, { 138, -107, "WAAS" }, { 140, 95, "SDCM" }, { 141, 167, "SDCM" }, { 143, 110, "BDSBAS" }, { 144, 140, "BDSBAS" }, { 147, 42, "NSAS" },
-	{ 148, -25, "ALSAT" },
+/* Where they are said to stand (L1 C/A PRN code assignments, gps.gov, January 2026; 999: not said). They are moved now and then: this only decides which ones are looked for first */
+static const struct { int prn; float lon; const char *name; } known[] = {
+	{ 120, 999, "ANGA" }, { 121, -5, "EGNOS" }, { 122, 143.5, "SouthPAN" }, { 123, 31.5, "EGNOS" }, { 124, 178, "SouthPAN" }, { 125, -16, "SDCM" }, { 127, 55, "GAGAN" },
+	{ 128, 83, "GAGAN" }, { 129, 90.5, "MSAS" }, { 130, 140, "BDSBAS" }, { 131, -117, "WAAS" }, { 132, 93.5, "GAGAN" }, { 133, -129, "WAAS" }, { 134, 91.5, "KASS" },
+	{ 135, -125, "WAAS" }, { 136, 5, "EGNOS" }, { 137, 127, "MSAS" }, { 138, -117, "WAAS" }, { 139, -175, "MSAS" }, { 140, 95, "SDCM" }, { 141, 167, "SDCM" }, { 142, 116, "KASS" },
+	{ 143, 110.5, "BDSBAS" }, { 144, 80, "BDSBAS" }, { 145, 38.2, "Pak-SBAS" }, { 147, 999, "ANGA" }, { 148, -24.8, "A-SBAS" }, { 150, 13, "EGNOS" }, { 158, -53.9, "UK SBAS" },
 };
 const char *kg_sbas_name(int prn)
 {
