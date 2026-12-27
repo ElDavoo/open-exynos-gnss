@@ -16,6 +16,7 @@ static uint32_t get32(const uint8_t *p) { return get16(p) | (uint32_t)get16(p + 
 void kg_engine_init(struct kg_engine *e)
 {
 	memset(e, 0, sizeof(*e));
+	e->gain = -1;
 	kg_nav_init(&e->nav);
 	e->tunc = 1e9;
 	e->cunc = 2.5e-6 * FREQL1;
@@ -98,6 +99,8 @@ static void read_measurements(struct kg_engine *e, const uint8_t *b, int n)
 		m->freq = KG_IF - (int32_t)get32(r + 0x18) * KG_NCO;
 		m->ttx = get32(r + 0x20) * 0.02 + r[0x1e] * 0.001;
 		m->cycles = (int32_t)get32(r + 0x28) / 1024.0;
+		m->turns = e->nav.ours && r[0x33] == 0xa5 ? (int32_t)get32(r + 0x2c) + get16(r + 0x30) / 65536.0 : NAN;        /* only the open firmware */
+		m->slips = r[0x32];
 		m->cn0 = get16(r + 0x42) * 0.1;
 		m->el = -99;
 	}
@@ -399,7 +402,7 @@ static int find_slot(struct kg_engine *e, int sat, double now, double var)
 		if (e->slot[i].seen < e->slot[best].seen)
 			best = i;
 	}
-	e->slot[best] = (struct kg_slot){ .sat = sat, .seen = now };
+	e->slot[best] = (struct kg_slot){ .sat = sat, .seen = now, .turns = NAN };
 	scale(e, X_M + best, 0);
 	e->P[X_M + best][X_M + best] = var;
 	return best;
@@ -540,7 +543,14 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 			rate = dot3(rs + 6 * i + 3, los) + OMGE / CLIGHT * (rs[4 + 6 * i] * e->x[0] - rs[3 + 6 * i] * e->x[1]) - CLIGHT * dts[1 + 2 * i];
 			dt -= s->seen;
 			/* the change since the last second from the carrier, else the Doppler */
-			if (sys == SYS_GPS && s->range && dt > 0.2 && dt < 3 && fabs((range - s->range) / dt + obs[i].D[0] * CLIGHT / freq) < 10) {
+			if (!isnan(who[i]->turns) && !isnan(s->turns) && s->slips == who[i]->slips && dt > 0.2 && dt < 3) {
+				/* the phase knows the change to some cm. It is the mean since the last epoch, so the tablet may have been slower or faster than now */
+				double mean = (rate + s->rate) / 2;
+
+				s->rate = rate;
+				rate = (who[i]->turns - s->turns) * CLIGHT / freq / dt - mean;
+				sg = 0.15 + 0.3 * pow(10, (18 - obs[i].SNR[0]) / 10);
+			} else if (s->rate = rate, sys == SYS_GPS && s->range && dt > 0.2 && dt < 3 && fabs((range - s->range) / dt + obs[i].D[0] * CLIGHT / freq) < 10) {
 				rate = (range - s->range) / dt - rate;
 				sg = (0.25 + 1.0 * pow(10, (18 - obs[i].SNR[0]) / 10)) / fmin(dt, 1);
 			} else {
@@ -560,6 +570,8 @@ static int filter_epoch(struct kg_engine *e, const obsd_t *obs, struct kg_meas *
 				e->sb[k] += (k < 3 ? h[X_V + k] : 1) * rate / SQ(sg);
 			}
 			s->range = range;
+			s->turns = who[i]->turns;
+			s->slips = who[i]->slips;
 			s->seen = e->prev;
 		}
 		if (!ok)
@@ -683,6 +695,7 @@ bool kg_engine_epoch(struct kg_engine *e, const uint8_t *d, size_t len)
 		if (p)
 			kg_glo_slots(&e->nav, kg_time(e, e->clock), p);
 	}
+	e->gain = e->nav.ours && b[13] & 0x80 ? b[13] & 31 : -1;
 	read_measurements(e, b + 16, b[12] > KG_MAXMEAS ? KG_MAXMEAS : b[12]);
 	e->epochs++;
 	e->fix.valid = false;

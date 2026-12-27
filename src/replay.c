@@ -10,6 +10,43 @@
 
 static int cmp(const void *a, const void *b) { double x = *(double *)a - *(double *)b; return x < 0 ? -1 : x > 0; }
 
+/* The range rate from the Doppler and from the phase of the carrier against that at the known place, m/s; the error of the clock is the median of all */
+static struct { double turns, before, sum[2], sq[2]; int n; uint8_t slips; } rate[256];
+static void rates(struct kg_engine *e, const double *ref)
+{
+	gtime_t t = kg_time(e, e->clock);
+	double r[2][KG_MAXMEAS], order[KG_MAXMEAS];
+	int who[KG_MAXMEAS], n = 0;
+
+	for (int i = 0; i < e->nmeas; i++) {
+		const struct kg_meas *m = &e->meas[i];
+		int q = m->num & 255, sys = satsys(m->sat, NULL);
+		struct kg_view v;
+		double at = e->clock / KG_TICK + m->trx, lam, dt = at - rate[q].before, turns = rate[q].turns;
+		bool good = !isnan(m->turns) && !isnan(turns) && dt < 1.5 && rate[q].slips == m->slips && rate[q].before > 0;
+
+		rate[q].before = at; rate[q].turns = m->turns; rate[q].slips = m->slips;
+		if (!m->sat || !good || !kg_orbit(&e->nav, m->sat, t) || !kg_look(e, m->sat, timeadd(t, -dt / 2), ref, &v))
+			continue;
+		lam = CLIGHT / (sys == SYS_CMP ? FREQ1_CMP : sys == SYS_GLO ? FREQ1_GLO : FREQL1);
+		r[1][n] = ((m->turns - turns) / dt + v.freq - kg_offset(&e->nav, sys)) * lam;
+		kg_look(e, m->sat, t, ref, &v);
+		r[0][n] = (-m->freq + v.freq) * lam;
+		who[n++] = q;
+	}
+	for (int k = 0; k < 2 && n > 4; k++) {
+		memcpy(order, r[k], n * sizeof(*order));
+		qsort(order, n, sizeof(*order), cmp);
+		for (int i = 0; i < n; i++) {
+			double x = r[k][i] - order[n / 2];
+
+			if (getenv("RATES") && k) printf("R %d %d %.3f %.3f\n", e->epochs, who[i], r[1][i], r[0][i]);
+			rate[who[i]].sum[k] += x;
+			rate[who[i]].sq[k] += x * x;
+			rate[who[i]].n += k;
+		}
+	}
+}
 /* -b: what each satellite's pseudorange deviates at the known place, with all corrections; summed up here */
 static double dev[MAXSAT + 1], devn[MAXSAT + 1], dev2[MAXSAT + 1];
 static void deviate(struct kg_engine *e, const double *ref, const double *rpos)
@@ -210,7 +247,7 @@ int main(int argc, char **argv)
 				bool ok = kg_engine_epoch(&e, m.data, m.len);
 
 				if (have)
-					deviate(&e, ref, rpos);
+					deviate(&e, ref, rpos), rates(&e, ref);
 
 				if (detail && e.run)
 					for (int i = 0; i < e.nmeas; i++) {
@@ -253,6 +290,11 @@ int main(int argc, char **argv)
 			}
 		}
 	}
+	for (int q = 0; q < 256; q++)
+		if (rate[q].n > 9)
+			printf("satellite %3d, %3d rates against the known place: Doppler %+.3f +- %.3f, phase %+.3f +- %.3f m/s\n", q, rate[q].n, rate[q].sum[0] / rate[q].n,
+			       sqrt(fmax(rate[q].sq[0] / rate[q].n - SQR(rate[q].sum[0] / rate[q].n), 0)), rate[q].sum[1] / rate[q].n,
+			       sqrt(fmax(rate[q].sq[1] / rate[q].n - SQR(rate[q].sum[1] / rate[q].n), 0)));
 	printf("%d epochs, %d positions, first after %.0f s, %d orbits, messages %u good %u bad", e.epochs, in, first, orbits, e.nav.good, e.nav.bad);
 	if (nd) {
 		qsort(dist, nd, sizeof(*dist), cmp);

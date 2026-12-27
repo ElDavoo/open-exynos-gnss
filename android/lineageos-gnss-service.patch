@@ -12,10 +12,10 @@ index 3878099..2ec1d54 100644
  # Camera flash
  /sys/devices/platform/soc@0/13870000.i2c/i2c-4/4-0049/sm5703-flash.*/leds/white:flash	brightness	0664	cameraserver	camera
 diff --git a/hal/gnss/Gnss.cpp b/hal/gnss/Gnss.cpp
-index bd14f70..d6434da 100644
+index bd14f70..b09835a 100644
 --- a/hal/gnss/Gnss.cpp
 +++ b/hal/gnss/Gnss.cpp
-@@ -27,10 +27,22 @@ constexpr int64_t kGpsWeekRolloverMs = 1554595182000LL;
+@@ -27,10 +27,34 @@ constexpr int64_t kGpsWeekRolloverMs = 1554595182000LL;
  constexpr int64_t k1024WeeksMs = 1024LL * 7 * 24 * 60 * 60 * 1000;
  
  // gps.h and IGnssCallback capability bits match. Declare only what is
@@ -32,6 +32,18 @@ index bd14f70..d6434da 100644
 +
 +bool sOpenLibrary = false;
 +
++// open-exynos-gnss adds the accuracies that the legacy structure has no place for, and says so with
++// its size.
++struct OpenLocation {
++    GpsLocation legacy;
++    float verticalAccuracy, speedAccuracy, bearingAccuracy;
++};
++// The same for the gain of the receiver, in steps
++struct OpenData {
++    ::GnssData legacy;
++    double gain;
++};
++
 +const char* chipName() {
 +    return sOpenLibrary ? "Samsung K140" : "Broadcom BCM4752";
 +}
@@ -39,7 +51,7 @@ index bd14f70..d6434da 100644
  ndk::ScopedAStatus unsupported() {
      return ndk::ScopedAStatus::fromExceptionCode(EX_UNSUPPORTED_OPERATION);
  }
-@@ -126,7 +138,9 @@ int32_t Gnss::sYearOfHw = 0;
+@@ -126,7 +150,9 @@ int32_t Gnss::sYearOfHw = 0;
  bool Gnss::sSvStatusEnabled = false;
  bool Gnss::sNmeaEnabled = false;
  
@@ -50,7 +62,7 @@ index bd14f70..d6434da 100644
  
  std::shared_ptr<IGnssCallback> Gnss::callback() {
      std::lock_guard<std::mutex> lock(sMutex);
-@@ -142,7 +156,7 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
+@@ -142,7 +168,7 @@ void Gnss::reportCapabilitiesAndInfo(const std::shared_ptr<IGnssCallback>& cb) {
      }
      cb->gnssSetCapabilitiesCb(capabilities);
      if (year != 0) {
@@ -59,7 +71,7 @@ index bd14f70..d6434da 100644
      }
  }
  
-@@ -283,8 +297,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssConfiguration(std::shared_ptr<IGnssConf
+@@ -283,8 +309,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssConfiguration(std::shared_ptr<IGnssConf
      return unsupported();
  }
  ndk::ScopedAStatus Gnss::getExtensionGnssMeasurement(
@@ -79,7 +91,7 @@ index bd14f70..d6434da 100644
  }
  ndk::ScopedAStatus Gnss::getExtensionGnssPowerIndication(
          std::shared_ptr<IGnssPowerIndication>*) {
-@@ -297,8 +320,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>
+@@ -297,8 +332,17 @@ ndk::ScopedAStatus Gnss::getExtensionGnssGeofence(std::shared_ptr<IGnssGeofence>
      return unsupported();
  }
  ndk::ScopedAStatus Gnss::getExtensionGnssNavigationMessage(
@@ -99,7 +111,83 @@ index bd14f70..d6434da 100644
  }
  ndk::ScopedAStatus Gnss::getExtensionAGnss(std::shared_ptr<IAGnss>*) {
      return unsupported();
-@@ -435,15 +467,16 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
+@@ -337,6 +381,9 @@ void Gnss::locationCb(GpsLocation* location) {
+         timestampMs += k1024WeeksMs;
+     }
+ 
++    const auto* more = sOpenLibrary && location->size == sizeof(OpenLocation)
++                               ? reinterpret_cast<const OpenLocation*>(location)
++                               : nullptr;
+     GnssLocation out = {
+             // GPS_LOCATION_HAS_* and GnssLocation::HAS_* match
+             .gnssLocationFlags = location->flags,
+@@ -346,6 +393,9 @@ void Gnss::locationCb(GpsLocation* location) {
+             .speedMetersPerSec = location->speed,
+             .bearingDegrees = location->bearing,
+             .horizontalAccuracyMeters = location->accuracy,
++            .verticalAccuracyMeters = more ? more->verticalAccuracy : 0,
++            .speedAccuracyMetersPerSecond = more ? more->speedAccuracy : 0,
++            .bearingAccuracyDegrees = more ? more->bearingAccuracy : 0,
+             .timestampMillis = timestampMs,
+             .elapsedRealtime =
+                     {
+@@ -397,6 +447,29 @@ void Gnss::svStatusCb(GpsSvStatus* svStatus) {
+     cb->gnssSvStatusCb(list);
+ }
+ 
++// The legacy interface does not tell the carrier frequency. This hardware receives one signal of each
++// system, all near L1; only GLONASS has a frequency for each pair of satellites (slots 1 to 24, from
++// its almanac).
++static double carrierFrequency(GnssConstellationType constellation, int svid) {
++    static constexpr int8_t kChannels[24] = {1, -4, 5, 6,  1, -4, 5, 6, -2, -7, 0, -1,
++                                             -2, -7, 0, -1, 4, -3, 3, 2, 4,  -3, 3, 2};
++    switch (constellation) {
++        case GnssConstellationType::GPS:
++        case GnssConstellationType::QZSS:
++        case GnssConstellationType::SBAS:
++        case GnssConstellationType::GALILEO:
++            return 1575.42e6;
++        case GnssConstellationType::BEIDOU:
++            return 1561.098e6;
++        case GnssConstellationType::GLONASS:
++            if (svid >= 1 && svid <= 24) return 1602e6 + 562.5e3 * kChannels[svid - 1];
++            if (svid >= 93 && svid <= 106) return 1602e6 + 562.5e3 * (svid - 100);
++            return 0;
++        default:
++            return 0;
++    }
++}
++
+ void Gnss::gnssSvStatusCb(GnssSvStatus* svStatus) {
+     std::shared_ptr<IGnssCallback> cb;
+     {
+@@ -410,14 +483,24 @@ void Gnss::gnssSvStatusCb(GnssSvStatus* svStatus) {
+     int n = std::min(svStatus->num_svs, static_cast<int>(GNSS_MAX_SVS));
+     for (int i = 0; i < n; i++) {
+         const ::GnssSvInfo& in = svStatus->gnss_sv_list[i];
++        const double carrier =
++                sOpenLibrary ? carrierFrequency(
++                                       static_cast<GnssConstellationType>(in.constellation), in.svid)
++                             : 0;
+         list.push_back({
+                 .svid = in.svid,
+                 // GNSS_CONSTELLATION_* and GNSS_SV_FLAGS_* match AIDL.
+                 .constellation = static_cast<GnssConstellationType>(in.constellation),
+                 .cN0Dbhz = in.c_n0_dbhz,
++                // measured behind the correlators
++                .basebandCN0DbHz = sOpenLibrary ? in.c_n0_dbhz : 0,
+                 .elevationDegrees = in.elevation,
+                 .azimuthDegrees = in.azimuth,
+-                .svFlag = in.flags,
++                .carrierFrequencyHz = static_cast<int64_t>(carrier),
++                .svFlag = in.flags |
++                          (carrier > 0 ? static_cast<int>(
++                                                 IGnssCallback::GnssSvFlags::HAS_CARRIER_FREQUENCY)
++                                       : 0),
+         });
+     }
+     cb->gnssSvStatusCb(list);
+@@ -435,15 +518,16 @@ void Gnss::nmeaCb(GpsUtcTime timestamp, const char* nmea, int length) {
  }
  
  void Gnss::setCapabilitiesCb(uint32_t capabilities) {
@@ -119,7 +207,7 @@ index bd14f70..d6434da 100644
  }
  
  void Gnss::acquireWakelockCb() {
-@@ -550,8 +583,185 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
+@@ -550,8 +634,203 @@ void Gnss::setSystemInfoCb(const ::GnssSystemInfo* info) {
          cb = sCallback;
      }
      if (cb != nullptr) {
@@ -299,8 +387,26 @@ index bd14f70..d6434da 100644
 +        o.basebandCN0DbHz = m.c_n0_dbhz;
 +        o.pseudorangeRateMps = m.pseudorange_rate_mps;
 +        o.pseudorangeRateUncertaintyMps = m.pseudorange_rate_uncertainty_mps;
-+        o.accumulatedDeltaRangeState = GnssMeasurement::ADR_STATE_UNKNOWN;
++        o.accumulatedDeltaRangeState = m.accumulated_delta_range_state;
++        o.accumulatedDeltaRangeM = m.accumulated_delta_range_m;
++        o.accumulatedDeltaRangeUncertaintyM = m.accumulated_delta_range_uncertainty_m;
 +        out.measurements.push_back(std::move(o));
++    }
++    // One amplifier in front of one converter for all systems
++    const auto* more = data->size == sizeof(OpenData) ? reinterpret_cast<const OpenData*>(data)
++                                                      : nullptr;
++    if (more != nullptr && more->gain >= 0) {
++        for (auto constellation :
++             {GnssConstellationType::GPS, GnssConstellationType::GLONASS,
++              GnssConstellationType::BEIDOU, GnssConstellationType::GALILEO}) {
++            out.gnssAgcs.push_back(
++                    {.agcLevelDb = more->gain,
++                     .constellation = constellation,
++                     .carrierFrequencyHz =
++                             constellation == GnssConstellationType::GLONASS
++                                     ? 1602000000
++                                     : static_cast<int64_t>(carrierFrequency(constellation, 1))});
++        }
      }
 +    cb->gnssMeasurementCb(out);
  }

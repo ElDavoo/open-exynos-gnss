@@ -47,7 +47,11 @@ u16 full size (`0x15d0`), u16 0, then a structure whose trailing zeros are not s
 | 0x20 | u32 | satellite time in 20 ms: GPS week time, BeiDou week time, GLONASS day time (Moscow) |
 | 0x24 | s32 | carrier wavelengths to add to the pseudorange. The sum is offset by an unknown constant, but its changes per second have a noise of 0.4 m at 24 dB-Hz and 1 to 3 m at 15 to 18 dB-Hz, instead of 5 to 10 m |
 | 0x28 | s32 | the same in 1/1024 |
+| 0x2c, 0x30 | s32, u16 | open firmware since 0.7, valid if u8 0x33 = 0xa5: phase of the carrier, whole wavelengths and 1/65536, growing with the distance. Unknown start, and half a wavelength uncertain. 0.02 to 0.05 m/s from one second to the next |
+| 0x32 | u8 | the same: counts how often the phase was lost |
 | 0x42 | u16 x n | signal strength in 0.1 dB-Hz, newest first |
+
+Byte 13 of the message (after the count): with the open firmware since 0.7 0x80 + gain of the receiver, 0 to 31 steps.
 
 The frequency (`0x18`) of the other systems has a constant error against GPS, measured with the device at rest in ten recordings:
 
@@ -109,7 +113,7 @@ The bits of the QZSS mask in the search list mean the same with both: bit 0 is Q
 | `0x13` | search list |
 | `0x54` | only the open firmware: u32 12, u32 uncertainty of the position in m, u32 1: there is a position |
 | `0x50` | only the open firmware: the end, it switches the radio off and answers with the same |
-| `0x55` | only the open firmware, since 0.6: u32 8, u16 number of blocks of 1 KB of raw samples, then into the shared memory, see `HARDWARE.md` there |
+| `0x55` | only the open firmware, since 0.6: u32 8, u16 number of blocks of 1 KB of raw samples, then into the shared memory, see `HARDWARE.md` there. Since 0.7 also with u32 12 and the number of blocks as u32 at 8; 0xffffffff: without an end, 0: stop |
 
 ### `0x13` search list
 

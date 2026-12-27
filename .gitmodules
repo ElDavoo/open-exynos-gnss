@@ -1,3 +1,6 @@
 [submodule "third_party/RTKLIB"]
 	path = third_party/RTKLIB
 	url = https://github.com/rtklibexplorer/RTKLIB
+[submodule "third_party/micro-ecc"]
+	path = third_party/micro-ecc
+	url = https://github.com/kmackay/micro-ecc

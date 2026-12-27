@@ -11,6 +11,8 @@ struct kg_raw {
 	int64_t sent;                   /* ns: time of the week (GPS, BeiDou) or of the day in Moscow (GLONASS) by the satellite's clock */
 	double sent_unc;                /* ns */
 	uint32_t state;                 /* RAW_... */
+	bool phase;                     /* the next two are good */
+	double range, range_unc;        /* m: change of the distance by the phase of the carrier. The unknown sign of the symbols leaves half a wavelength open */
 	double cn0, rate, rate_unc, freq;       /* dB-Hz; m/s, positive: goes away, with the error of our clock in it; Hz */
 };
 struct kg_raw_clock {

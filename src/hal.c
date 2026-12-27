@@ -27,6 +27,7 @@ static const char *const firmware[] = { "/vendor/firmware/open-gnss-k140.bin", "
 #define DATA "/data/vendor/gps/"
 #define ORBITS DATA "orbits.rnx"
 #define STATE DATA "state.txt"
+#define CHAIN DATA "osnma.bin"              /* the key chain of Galileo, proven earlier */
 #define DOWNLOAD DATA "download.rnx"
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
@@ -94,6 +95,14 @@ static void load(void)
 	}
 	if (f)
 		fclose(f);
+	f = fopen(CHAIN, "rb");
+	if (f) {
+		uint8_t b[600];
+
+		if (s.osnma && kg_osnma_load(s.osnma, b, fread(b, 1, sizeof(b), f)))
+			LOG("Galileo's key chain is known");
+		fclose(f);
+	}
 	if (!s.eng.hinted) {
 		char zone[PROP_VALUE_MAX] = "";
 
@@ -108,6 +117,18 @@ static void save(void)
 	FILE *f;
 
 	kg_orbits_save(&s.eng.nav, ORBITS);
+	if (s.osnma) {
+		uint8_t b[600];
+		size_t n = kg_osnma_save(s.osnma, b, sizeof(b));
+		bool ok;
+
+		f = n ? fopen(CHAIN ".new", "wb") : NULL;
+		if (f) {
+			ok = fwrite(b, 1, n, f) == n;
+			if (!fclose(f) && ok)
+				rename(CHAIN ".new", CHAIN);
+		}
+	}
 	if (!s.eng.run || !p->valid || p->hacc > 200)
 		return;
 	f = fopen(STATE ".new", "w");
@@ -143,6 +164,49 @@ static void constellation(int num, int sat, uint8_t *system, int16_t *svid)
 	else if (kg_is_gal(num)) { *system = GNSS_CONSTELLATION_GALILEO; *svid = num - 83; }
 	else { *system = GNSS_CONSTELLATION_SBAS; *svid = num; }
 }
+/* The satellites in the sentences of NMEA 4.11: GSA (which are used, and what their geometry does to the errors) and GSV (all, four in each). dop: of the whole, HDOP is [2] */
+static void sentences(const GnssSvStatus *sv, const double dop[4], int64_t utc)
+{
+	static const struct { int system, id, add; char talker[3]; } sys[5] = { { GNSS_CONSTELLATION_GPS, 1, 0, "GP" }, { GNSS_CONSTELLATION_GLONASS, 2, 64, "GL" },
+		{ GNSS_CONSTELLATION_GALILEO, 3, 0, "GA" }, { GNSS_CONSTELLATION_BEIDOU, 4, 0, "GB" }, { GNSS_CONSTELLATION_QZSS, 5, -192, "GQ" } };
+	char b[120];
+
+	for (int k = 0; k < 5; k++) {
+		int used = 0, all = 0, n = 0, at = 0;
+
+		for (int i = 0; i < sv->num_svs; i++)
+			if (sv->gnss_sv_list[i].constellation == sys[k].system) {
+				all++;
+				used += !!(sv->gnss_sv_list[i].flags & GNSS_SV_FLAGS_USED_IN_FIX);
+			}
+		if (used) {
+			at = snprintf(b, sizeof(b), "GNGSA,A,3");
+			for (int i = 0; i < sv->num_svs && n < 12; i++)
+				if (sv->gnss_sv_list[i].constellation == sys[k].system && sv->gnss_sv_list[i].flags & GNSS_SV_FLAGS_USED_IN_FIX) {
+					at += snprintf(b + at, sizeof(b) - at, ",%02d", sv->gnss_sv_list[i].svid + sys[k].add);
+					n++;
+				}
+			for (; n < 12; n++)
+				at += snprintf(b + at, sizeof(b) - at, ",");
+			snprintf(b + at, sizeof(b) - at, ",%.1f,%.1f,%.1f,%d", dop[1], dop[2], dop[3], sys[k].id);
+			nmea(b, utc);
+		}
+		n = 0;
+		for (int i = 0; i < sv->num_svs; i++) {
+			const GnssSvInfo *o = &sv->gnss_sv_list[i];
+
+			if (o->constellation != sys[k].system)
+				continue;
+			if (n % 4 == 0)
+				at = snprintf(b, sizeof(b), "%sGSV,%d,%d,%02d", sys[k].talker, (all + 3) / 4, n / 4 + 1, all);
+			at += snprintf(b + at, sizeof(b) - at, ",%02d,%02.0f,%03.0f,%02.0f", o->svid + sys[k].add, fmax(o->elevation, 0), o->azimuth, o->c_n0_dbhz);
+			if (++n % 4 == 0 || n == all) {
+				snprintf(b + at, sizeof(b) - at, ",%d", sys[k].id == 3 ? 7 : 1);        /* the signal: E1 is number 7, the others are 1 */
+				nmea(b, utc);
+			}
+		}
+	}
+}
 /* a subframe or string of a navigation message, for apps */
 static void page(void *arg, const struct kg_page *p)
 {
@@ -155,15 +219,21 @@ static void page(void *arg, const struct kg_page *p)
 	if (!report)
 		return;
 	constellation(p->num, kg_sat(&s.eng.nav, p->num), &system, &m.svid);
-	m.type = system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
+	m.type = system == GNSS_CONSTELLATION_GALILEO ? GNSS_NAVIGATION_MESSAGE_TYPE_GAL_I : system == GNSS_CONSTELLATION_GLONASS ? GNSS_NAVIGATION_MESSAGE_TYPE_GLO_L1CA : system == GNSS_CONSTELLATION_BEIDOU ? GNSS_NAVIGATION_MESSAGE_TYPE_BDS_D1 :
 		 GNSS_NAVIGATION_MESSAGE_TYPE_GPS_L1CA;         /* QZSS: the type has no name in this old interface, the number of the satellite tells it */
 	report(&m);
 }
+static bool reading(void *a) { (void)a; return g.page != NULL; }
+/* the same for the gain of the receiver, in steps; -1: unknown */
+struct measurements { GnssData d; double gain; };
 static void report_raw(const struct kg_engine *e, gnss_measurement_callback report)
 {
-	static GnssData d;              /* 10 KB, only this thread */
+	static struct measurements all; /* 10 KB, only this thread */
+	static struct { bool on; uint8_t slips; uint32_t breaks; } was[256];    /* by the number of the satellite */
+	bool now[256] = { 0 };
 	static uint32_t breaks;
 	static uint64_t before;
+	GnssData *d = &all.d;
 	struct kg_raw r[KG_MAXMEAS];
 	struct kg_raw_clock c;
 	int n = kg_raw(e, &c, r, KG_MAXMEAS < GNSS_MAX_MEASUREMENT ? KG_MAXMEAS : GNSS_MAX_MEASUREMENT);
@@ -171,28 +241,48 @@ static void report_raw(const struct kg_engine *e, gnss_measurement_callback repo
 	if (e->clock < before)          /* the core has started again */
 		breaks++;
 	before = e->clock;
-	memset(&d, 0, sizeof(d));
-	d.size = sizeof(d);
-	d.measurement_count = n;
-	d.clock = (GnssClock){ .size = sizeof(GnssClock), .time_ns = c.ns, .hw_clock_discontinuity_count = breaks };
+	memset(&all, 0, sizeof(all));
+	all.gain = e->gain;
+	d->size = sizeof(all);
+	d->measurement_count = n;
+	d->clock = (GnssClock){ .size = sizeof(GnssClock), .time_ns = c.ns, .hw_clock_discontinuity_count = breaks };
 	if (c.full) {
-		d.clock.flags = GNSS_CLOCK_HAS_FULL_BIAS | GNSS_CLOCK_HAS_BIAS | GNSS_CLOCK_HAS_BIAS_UNCERTAINTY | GNSS_CLOCK_HAS_DRIFT |
+		d->clock.flags = GNSS_CLOCK_HAS_FULL_BIAS | GNSS_CLOCK_HAS_BIAS | GNSS_CLOCK_HAS_BIAS_UNCERTAINTY | GNSS_CLOCK_HAS_DRIFT |
 				GNSS_CLOCK_HAS_DRIFT_UNCERTAINTY | GNSS_CLOCK_HAS_LEAP_SECOND;
-		d.clock.full_bias_ns = c.full_bias; d.clock.bias_ns = c.bias; d.clock.bias_uncertainty_ns = c.bias_unc;
-		d.clock.drift_nsps = c.drift; d.clock.drift_uncertainty_nsps = c.drift_unc; d.clock.leap_second = c.leap;
+		d->clock.full_bias_ns = c.full_bias; d->clock.bias_ns = c.bias; d->clock.bias_uncertainty_ns = c.bias_unc;
+		d->clock.drift_nsps = c.drift; d->clock.drift_uncertainty_nsps = c.drift_unc; d->clock.leap_second = c.leap;
 	}
 	for (int i = 0; i < n; i++) {
-		GnssMeasurement *o = &d.measurements[i];
+		GnssMeasurement *o = &d->measurements[i];
 
 		*o = (GnssMeasurement){ .size = sizeof(*o), .flags = GNSS_MEASUREMENT_HAS_CARRIER_FREQUENCY, .time_offset_ns = r[i].offset, .state = r[i].state,
 			.received_sv_time_in_ns = r[i].sent, .received_sv_time_uncertainty_in_ns = (int64_t)ceil(r[i].sent_unc), .c_n0_dbhz = r[i].cn0,
 			.pseudorange_rate_mps = r[i].rate, .pseudorange_rate_uncertainty_mps = r[i].rate_unc, .carrier_frequency_hz = r[i].freq };
 		for (int k = 0; k < e->nmeas; k++)
-			if (e->meas[k].num == r[i].num)
+			if (e->meas[k].num == r[i].num) {
 				constellation(e->meas[k].num, e->meas[k].sat, &o->constellation, &o->svid);
+				if (!r[i].phase)
+					continue;
+				int q = r[i].num & 255;
+
+				o->accumulated_delta_range_m = r[i].range;
+				o->accumulated_delta_range_uncertainty_m = r[i].range_unc;
+				o->accumulated_delta_range_state = GNSS_ADR_STATE_VALID | 16;   /* 16: AIDL's ADR_STATE_HALF_CYCLE_REPORTED */
+				if (!was[q].on || was[q].breaks != breaks)
+					o->accumulated_delta_range_state |= GNSS_ADR_STATE_RESET;
+				else if (was[q].slips != e->meas[k].slips)
+					o->accumulated_delta_range_state |= GNSS_ADR_STATE_CYCLE_SLIP;
+				was[q].slips = e->meas[k].slips;
+				was[q].breaks = breaks;
+				now[q] = true;
+			}
 	}
-	report(&d);
+	for (int i = 0; i < 256; i++)
+		was[i].on = now[i];
+	report(d);
 }
+/* The old interface has no place for these: they follow it, and the size tells that they are there. For the service of the ROM (android/) */
+struct location { GpsLocation l; float vertical, speed, bearing; };
 static void epoch(void *a, struct kg_session *k)
 {
 	const struct kg_fix *f = &k->eng.fix;
@@ -201,6 +291,8 @@ static void epoch(void *a, struct kg_session *k)
 	gtime_t near = kg_time(&k->eng, k->eng.clock);
 	double unc;
 	const double *p = kg_where(&k->eng, &unc);
+	double azel[2 * KG_MAXMEAS], dop[4] = { 0 };
+	int nused = 0;
 
 	(void)a;
 	for (int i = 0; i < k->eng.nmeas && sv.num_svs < GNSS_MAX_SVS; i++) {
@@ -218,8 +310,13 @@ static void epoch(void *a, struct kg_session *k)
 				o->azimuth = v.az;
 			}
 		}
-		if (m->used)
+		if (m->used) {
 			o->flags |= GNSS_SV_FLAGS_USED_IN_FIX;
+			if (o->elevation > 0) {
+				azel[2 * nused] = o->azimuth * D2R;
+				azel[2 * nused++ + 1] = o->elevation * D2R;
+			}
+		}
 	}
 	/* Galileo is measured every 5 or 30 s, and stays in the list until the next time */
 	{
@@ -245,21 +342,30 @@ static void epoch(void *a, struct kg_session *k)
 		gtime_t u = gpst2utc(f->time);
 		double speed = hypot(f->ve, f->vn), bearing = atan2(f->ve, f->vn) * R2D, ep[6], la = fabs(f->lat), lo = fabs(f->lon);
 		int64_t ms = (int64_t)u.time * 1000 + (int64_t)(u.sec * 1000);
-		GpsLocation l = { .size = sizeof(l), .latitude = f->lat, .longitude = f->lon, .altitude = f->alt, .speed = speed,
-				  .bearing = bearing < 0 ? bearing + 360 : bearing, .accuracy = f->hacc, .timestamp = ms };
+		struct location o = { .l = { .size = sizeof(o), .latitude = f->lat, .longitude = f->lon, .altitude = f->alt, .speed = speed,
+				  .bearing = bearing < 0 ? bearing + 360 : bearing, .accuracy = f->hacc, .timestamp = ms }, .vertical = f->vacc, .speed = f->sacc };
+		GpsLocation *l = &o.l;
 		char b[120];
+		double pos[3] = { f->lat * D2R, f->lon * D2R, f->alt }, sea = geoidh(pos);      /* sea level above the ellipsoid */
 
-		l.flags = GPS_LOCATION_HAS_LAT_LONG | GPS_LOCATION_HAS_ALTITUDE | GPS_LOCATION_HAS_SPEED | GPS_LOCATION_HAS_ACCURACY;
-		if (speed > 0.5)
-			l.flags |= GPS_LOCATION_HAS_BEARING;
+		dops(nused, azel, 0, dop);
+		if (!(dop[2] > 0))
+			dop[0] = dop[1] = dop[2] = dop[3] = 99.9;
+		l->flags = GPS_LOCATION_HAS_LAT_LONG | GPS_LOCATION_HAS_ALTITUDE | GPS_LOCATION_HAS_SPEED | GPS_LOCATION_HAS_ACCURACY |
+			   GPS_LOCATION_HAS_VERTICAL_ACCURACY | GPS_LOCATION_HAS_SPEED_ACCURACY;
+		if (speed > 0.5) {
+			o.bearing = fmin(atan2(f->sacc, speed) * R2D, 180);
+			l->flags |= GPS_LOCATION_HAS_BEARING | GPS_LOCATION_HAS_BEARING_ACCURACY;
+		}
 		reported = t;
-		g.cb->location_cb(&l);
+		g.cb->location_cb(l);
 		time2epoch(u, ep);
-		snprintf(b, sizeof(b), "GNGGA,%02.0f%02.0f%05.2f,%02d%08.5f,%c,%03d%08.5f,%c,1,%02d,1.0,%.1f,M,0.0,M,,", ep[3], ep[4], ep[5], (int)la, (la - (int)la) * 60,
-			 f->lat < 0 ? 'S' : 'N', (int)lo, (lo - (int)lo) * 60, f->lon < 0 ? 'W' : 'E', f->used, f->alt);
+		snprintf(b, sizeof(b), "GNGGA,%02.0f%02.0f%05.2f,%02d%08.5f,%c,%03d%08.5f,%c,1,%02d,%.1f,%.1f,M,%.1f,M,,", ep[3], ep[4], ep[5], (int)la, (la - (int)la) * 60,
+			 f->lat < 0 ? 'S' : 'N', (int)lo, (lo - (int)lo) * 60, f->lon < 0 ? 'W' : 'E', f->used, dop[2], f->alt - sea, sea);
 		nmea(b, ms);
+		sentences(&sv, dop, ms);
 		snprintf(b, sizeof(b), "GNRMC,%02.0f%02.0f%05.2f,A,%02d%08.5f,%c,%03d%08.5f,%c,%.2f,%.1f,%02.0f%02.0f%02.0f,,,A", ep[3], ep[4], ep[5], (int)la, (la - (int)la) * 60,
-			 f->lat < 0 ? 'S' : 'N', (int)lo, (lo - (int)lo) * 60, f->lon < 0 ? 'W' : 'E', speed * 1.943844, l.bearing, ep[2], ep[1], fmod(ep[0], 100));
+			 f->lat < 0 ? 'S' : 'N', (int)lo, (lo - (int)lo) * 60, f->lon < 0 ? 'W' : 'E', speed * 1.943844, l->bearing, ep[2], ep[1], fmod(ep[0], 100));
 		nmea(b, ms);
 	}
 	if (t - saved > 60) {
@@ -298,11 +404,33 @@ static struct {
 } supl;
 static void *supl_thread(void *arg)
 {
-	int n = kg_supl(SUPL_SERVER, supl.now, &supl.o, supl.why, sizeof(supl.why));
+	char helper[PROP_VALUE_MAX] = "";
+	int n;
+
+	/*
+	 * Android's rules forbid the network to a GNSS service. A ROM that keeps them has a program of its own for this (src/supl-cli.c): init starts
+	 * it when vendor.gps.supl becomes 1, and it leaves the orbits as a file, like a download by the system
+	 */
+	__system_property_get("ro.vendor.gps.supl_service", helper);
+	if (helper[0] == '1') {
+		n = -1;
+		snprintf(supl.why, sizeof(supl.why), "the service for it has not answered");
+		unlink(DOWNLOAD);
+		__system_property_set("vendor.gps.supl", "0");
+		__system_property_set("vendor.gps.supl", "1");
+		for (int i = 0; i < 120 && n < 0; i++) {
+			usleep(500000);
+			if (!access(DOWNLOAD, R_OK))
+				n = 0;
+		}
+	} else {
+		n = kg_supl(SUPL_SERVER, supl.now, &supl.o, supl.why, sizeof(supl.why));
+	}
 
 	(void)arg;
 	pthread_mutex_lock(&g.lock);
 	supl.n = n;
+	g.download |= !n;
 	supl.running = false;
 	supl.ready = true;
 	pthread_mutex_unlock(&g.lock);
@@ -338,6 +466,9 @@ static void supl_step(bool wanted)
 	pthread_mutex_unlock(&g.lock);
 	if (ready && supl.n > 0) {
 		LOG("SUPL: %d orbits, %d of them new", supl.n, kg_orbits_merge(&s.eng.nav, &supl.o, now(NULL)));
+		supl.fails = 0;
+		supl.next = kg_boottime() + SUPL_AGAIN;
+	} else if (ready && !supl.n) {          /* in the file: take_changes() reads it */
 		supl.fails = 0;
 		supl.next = kg_boottime() + SUPL_AGAIN;
 	} else if (ready) {
@@ -402,7 +533,9 @@ static void run(void *arg)
 	s.now = now;
 	s.epoch = epoch;
 	s.page = page;
+	s.reading = reading;
 	kg_session_galileo(&s, -1);
+	kg_session_osnma(&s, true);
 	for (size_t i = 0; !s.fw && i < sizeof(firmware) / sizeof(*firmware); i++)
 		if (kg_session_firmware(&s, firmware[i]))
 			LOG("firmware %s, %zu bytes", firmware[i], s.fwlen);

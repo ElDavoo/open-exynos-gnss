@@ -88,6 +88,8 @@ struct kg_meas {
 	double ttx, trx;                /* satellite time as sent; receiver time relative to the epoch; s */
 	double freq, cn0;               /* Doppler including the clock error, Hz; dB-Hz */
 	double cycles;                  /* carrier wavelengths to add for precise changes */
+	double turns;                   /* phase of the carrier as wavelengths of distance, from an unknown start, half ones uncertain; NAN: not locked */
+	uint8_t slips;                  /* counts how often it was lost */
 	double az, el;                  /* degrees; el < -90: unknown */
 	double res, sg;                 /* difference to the filter, and what is expected; m */
 	double rr, rs;                  /* range rate left over if the tablet stands still, and what is expected; m/s */
@@ -104,12 +106,13 @@ struct kg_fix {
 };
 enum { X_P, X_V = 3, X_B = 6, X_D, X_G, X_C, X_M, KG_SLOTS = 32, KG_NX = X_M + KG_SLOTS };
 /* what the filter remembers of a satellite; its error by echoes is the state X_M + slot */
-struct kg_slot { int sat; double seen, range; int shift; };
+struct kg_slot { int sat; double seen, range; int shift; double turns, rate; uint8_t slips; };     /* the last two: phase of the carrier, and the range rate expected at rest */
 struct kg_engine {
 	struct kg_nav nav;
 	struct kg_meas meas[KG_MAXMEAS];
 	int nmeas;
 	uint64_t clock;                 /* of the epoch, ticks */
+	int gain;                       /* of the receiver, 0 to 31 steps; -1: unknown */
 	bool run;                       /* the filter runs */
 	bool verified;                  /* a satellite has confirmed the time */
 	double x[KG_NX], P[KG_NX][KG_NX];

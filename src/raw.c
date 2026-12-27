@@ -44,6 +44,12 @@ int kg_raw(const struct kg_engine *e, struct kg_raw_clock *c, struct kg_raw *out
 		r->freq = freq;
 		r->rate = -(m->freq - kg_offset(&e->nav, bds ? SYS_CMP : glo ? SYS_GLO : SYS_GPS)) * CLIGHT / freq;     /* as in engine.c */
 		r->rate_unc = m->rs > 0 ? m->rs : 1;
+		if (!isnan(m->turns)) {
+			r->phase = true;
+			r->range = m->turns * CLIGHT / freq;
+			/* a sum of 20 ms has this noise, and the loop of 3 Hz lets a third through */
+			r->range_unc = (0.005 + 0.35 / sqrt(2 * 0.02 * pow(10, m->cn0 / 10)) / (2 * M_PI)) * CLIGHT / freq;
+		}
 		r->state = RAW_CODE | RAW_BIT;
 		if (glo)
 			r->state |= RAW_SYMBOL | RAW_STRING | RAW_TOD_KNOWN | (m->flags & 8 ? RAW_TOD : 0);

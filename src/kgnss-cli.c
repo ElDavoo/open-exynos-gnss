@@ -102,6 +102,7 @@ static void epoch(void *a, struct kg_session *s)
 		deviations(s);
 	fflush(stdout);
 }
+static bool cli_reading(void *a) { (void)a; return true; }
 int main(int argc, char **argv)
 {
 	static struct kg_session s = { .fd = -1, .now = now, .log = out, .epoch = epoch };
@@ -124,9 +125,20 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "-o") && i + 1 < argc) printf("%d orbits\n", kg_orbits_load(&s.eng.nav, argv[++i], now(NULL)));
 		else if (!strcmp(argv[i], "-w") && i + 1 < argc) save = argv[++i];
 		else if (!strcmp(argv[i], "-x") && i + 1 < argc) extra = argv[++i];
+		else if (!strcmp(argv[i], "-F") && i + 1 < argc) s.forge = atoi(argv[++i]);     /* test: this Galileo satellite is forged */
+		else if (!strcmp(argv[i], "-k") && i + 1 < argc) {      /* the key chain, stored by the library */
+			uint8_t b[600];
+			FILE *k = fopen(argv[++i], "rb");
+
+			kg_session_osnma(&s, true);
+			printf("key chain %s\n", k && kg_osnma_load(s.osnma, b, fread(b, 1, sizeof(b), k)) ? "known" : "unknown");
+			if (k)
+				fclose(k);
+		}
 		else if (!strcmp(argv[i], "-c")) s.chat = true;
 		else if (!strcmp(argv[i], "-r") && i + 1 < argc) s.record = fopen(argv[++i], "wb");
 		else if (!strcmp(argv[i], "-g") && i + 1 < argc) kg_session_galileo(&s, atof(argv[++i]));
+		else if (!strcmp(argv[i], "-s")) kg_session_osnma(&s, true), s.reading = cli_reading;
 		else if (!strcmp(argv[i], "-q")) quiet = true;
 		else if (!strcmp(argv[i], "-z") && i + 1 < argc) kg_hint_zone(&s.eng, argv[++i]);
 		else if (!strcmp(argv[i], "-d") && i + 3 < argc) {

@@ -8,6 +8,7 @@ The core (`K140`, firmware `K140_TRK_RAM_4.0.28.a2`, device `/dev/gnss_ipc`) onl
 |---|---|---|
 | Programs | `gpsd` 4.8 MB, `gps.default.so` 240 KB, both closed | `gps.default.so` 635 KB, open; no daemon |
 | Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and **Galileo** with the open firmware |
+| Forged satellites | not noticed | Galileo's signatures (**OSNMA**) are checked on the device; a satellite with a wrong one is not used |
 | Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received, without a network; or, if assisted GPS is switched on in Android, current ones from a SUPL server |
 | Position | closed | Kalman filter on top of [RTKLIB](https://github.com/rtklibexplorer/RTKLIB) |
 
@@ -25,6 +26,9 @@ Tested on one SM-T585, indoors at a window, in December 2026, with the open firm
 - Orbits calculated forward by the device (`src/predict.c`), against what the satellites sent later: GPS and BeiDou 45 m after 16 hours and 200 to 250 m after 2.5 days (3D, median), clocks 1 to 3 m. GLONASS 110 m and 500 m. The position of the Earth's pole, which this needs, is found from four received orbits to 0.01 seconds of arc
 - Assisted GPS (SUPL 2 with LPP, `src/supl.c`): the current orbits of **all four systems** in one answer of 8 KB, 121 in 0.4 s over LTE. Compared with the public orbits of the IGS: GPS and BeiDou identical, Galileo and GLONASS within 2 m of the neighbouring set. (Until 27 December it asked with RRLP and got GPS only; then the first position came after 28, 45 and 58 s, and once not within 110 s, without assistance never within 110 s.) With older orbits of its own the library needs 25 to 33 s without any network
 - **Galileo** (`src/gal.c`): the correlation engine of the core cannot make its codes, so the open firmware hands over 1.2 s of raw samples every 5 s, or every 30 s when the position is good, and the main processor looks for the pilot signal E1-C where it has to be. 1.6 s of processor time for each, at low priority. At a window 3 to 6 satellites from 12 dB-Hz on, up to 5 of them used; Android's apps see them as Galileo, with raw measurements. In three rounds in turns 9.0 to 11.5 satellites were used with it and 7.5 to 8.6 without; whether positions get better cannot be told from so few. Its orbits come only through SUPL or from a file
+- **OSNMA, the signature of Galileo's messages** (`src/osnma.c`, `galnav.c`, `follow.c`): see [below](#galileos-signature-osnma)
+- The phase of the carrier for apps (accumulated delta range, half a wavelength uncertain) with the open firmware since 0.7: the difference between two satellites lies within 0.7 to 1.5 cm of a smooth curve. The library takes its own speed from it, too: at rest 0.11 instead of 0.16 m/s
+- NMEA 4.11: GGA, RMC, GSA and GSV of every system; real DOP values, and the height above sea level (geoid of RTKLIB, EGM96)
 - Works again after deep sleep, 3 of 3 times, with a position after 17 to 20 s
 - The week of GPS (1024 weeks, next rollover in 2038) is completed with BeiDou's full week number or, without it, with the date of the software. A wrong clock of the system does not matter: tested with one hour off (first position after 34 s) and without any clock (time and week found, but too few satellites for a position in that test)
 - Runs in Android's GNSS service with SELinux enforcing
@@ -42,11 +46,38 @@ Not tested or missing:
 - Heights can be wrong by 40 m at a window, where most satellites are on one side
 - Other devices. The Galaxy A3 2017 (SM-A320F) and other Exynos 7870 devices should have the same core. `gpsd` also contains firmware for its siblings K100, K102, K103, K141, K142, K146 and K148 (other Exynos chips); those will need changes
 - QZSS (Japan and its neighbours) is written, but was never received: no such satellite can be seen from Europe. Tested are only the codes (calculated in two ways), the messages (packed and read again) and a simulated position in Tokyo
-- SBAS: no such satellite arrives where the tablet can be, see the README of the firmware. The navigation messages of Galileo
+- SBAS: no such satellite arrives where the tablet can be, see the README of the firmware
 
 ## Devices with this chip
 
 The Exynos 7870 (`universal7870`) is in the Samsung Galaxy Tab A 10.1 2016 (SM-T580, **SM-T585**), J7 2016 (SM-J710), J7 Prime (SM-G610), A3 2017 (SM-A320), J5 2017 (SM-J530), J7 2017 / J7 Pro (SM-J730), J7 Nxt / Core (SM-J701), J6 (SM-J600), A6 2018 (SM-A600) and M10 (SM-M105). **Only the SM-T585 was tested.** The others should have the same GNSS core, if they do not use a separate GPS chip (as the SM-T580 does, from Broadcom). Reports are welcome.
+
+## Galileo's signature (OSNMA)
+
+Anybody with a cheap transmitter can pretend to be a satellite. Galileo signs its messages since 2025, and this library checks that **on the device, without a network**, after the [ICD 1.1](https://www.gsc-europa.eu/sites/default/files/sites/all/files/Galileo_OSNMA_SIS_ICD_v1.1.pdf):
+
+1. The firmware hands over all raw samples without an end. `src/galnav.c` follows up to five Galileo satellites in them (pilot E1-C for the carrier, E1-B for the message), `src/osnma.c` collects the pages.
+2. The root key has an ECDSA signature (P-256 or P-521). The public key is built in (number 2, in use since December 2025), and new ones are accepted from the satellites if they fit the built-in Merkle tree.
+3. Every 30 s the satellites publish the key of the half minute before. With it the tags of the orbits are checked.
+4. A right signature: the signed orbit takes the place of the one from the internet if it is newer, or if that one is more than 30 m off. A wrong one twice (four times if the message had to be put together): **the satellite is not used** for ten minutes, or until a right one comes.
+
+| Tested | Result |
+|---|---|
+| all 19 official test vectors of the ICD | up to 13,680 tags in each, no false alarm; new keys, a revoked key and "do not use" are understood |
+| the same with one bit of an orbit changed under a right checksum | 142 of 142 checks wrong |
+| live at a window, 27 December 2026 | root key after 6.5 minutes, 6 signatures of it, 4 keys and 25 tags right, none wrong |
+| these pages again with one satellite forged | all 9 checks of E34 wrong, or 4 of E05; the others stay right |
+| pages lost by weak signals (1 h of a test vector) | 0 / 10 / 20 / 40 / 60 % lost: 11303 / 8765 / 6748 / 3164 / 1091 tags |
+
+What it needs and what it cannot do:
+
+- About 23 dB-Hz. Below that the pages have errors, and a satellite counts as *not checked*, not as forged. The first time the root key needs up to ten minutes; later it is known (`osnma.bin`), and about a minute is enough.
+- 13 % of one Cortex-A53 at 1.6 GHz for each satellite and 4 % for the stream. So without a pause only while an app reads navigation messages; else at most four minutes twice per hour.
+- GPS, GLONASS and BeiDou do not sign anything. They can only be compared with the others.
+- A recorded signal that is sent again a little later has right signatures. That is only noticed if the clock of the system is right.
+- Apps get the original pages (`TYPE_GAL_I`), so [GPSTest](https://github.com/barbeau/gpstest) can check them once more by itself.
+
+Other implementations: [daniestevez/galileo-osnma](https://github.com/daniestevez/galileo-osnma) (Rust), [Algafix/OSNMA](https://github.com/Algafix/OSNMA) (Python, has the test vectors in a handy format). No code was taken from them.
 
 ## Assisted GPS and privacy
 
@@ -64,6 +95,9 @@ It asks only while an app uses GPS, only if "assisted GPS" is on (`settings get 
 - `src/supl.c`: the SUPL client with its own LPP decoder, 640 lines, no other dependency than the device's `libssl`
 - `src/gal.c`, `e1c.h`: Galileo E1-C from raw samples, and its codes (from the public ICD)
 - `src/sdr.c`, `sdr-file.c`: GPS and Galileo from a recording of raw samples, on a PC
+- `src/follow.c`, `galnav.c`: follows Galileo satellites in the endless stream and reads their messages
+- `src/osnma.c`, `p521.c`: Galileo's signature; P-256 is from [micro-ecc](https://github.com/kmackay/micro-ecc)
+- `test/osnma`: runs the official test vectors; `test/hal.c`: loads the library as Android does and prints what apps get
 - `src/hal.c`: the Android library with the classic `hardware/gps.h` interface
 - `src/kgnss-cli.c`: a command line program for Linux and Android
 - `src/test.c`: tests with simulated satellites

@@ -177,6 +177,47 @@ static double cpu_time(void)
 	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
 	return t.tv_sec + t.tv_nsec * 1e-9;
 }
+static void raw_found(struct kg_galileo *r, const uint8_t *ring, uint64_t mask, uint64_t end, uint64_t first, double c0, int late)
+{
+	int n = kg_gal_measure(&r->eng, ring, mask, end, RAW_TENTHS, first, r->found, sizeof(r->found)), o;
+
+	r->took = cpu_time() - c0;
+	o = snprintf(r->text, sizeof(r->text), "Galileo: %d in %.2f s (%d):", n, r->took, late);
+	for (int i = 1; i <= 36 && o < (int)sizeof(r->text) - 30; i++) {
+		double cn0, z = kg_gal_strength(i, &cn0);
+
+		if (z > 5)
+			o += snprintf(r->text + o, sizeof(r->text) - o, " E%02d %.0f", i, cn0);
+	}
+	r->fresh = n > 0;
+}
+/* the same out of the endless stream; what is found there can be followed */
+static void raw_follow(struct kg_galileo *r)
+{
+	uint64_t mask, end, first;
+	double c0 = cpu_time();
+	const uint8_t *ring = kg_follow_ring(r->follow, &mask, &end, &first);
+
+	r->text[0] = 0;
+	if (!ring)
+		return;
+	memset(r->found, 0, sizeof(r->found));
+	raw_found(r, ring, mask, end, first, c0, 0);
+	for (int i = 0; i < r->found[12]; i++) {
+		const uint8_t *m = r->found + 16 + 116 * i;
+		uint64_t now = first + 4 * end, c = 0;
+		uint32_t f = 0, t = 0;
+
+		for (int k = 0; k < 4; k++) {
+			c |= (uint64_t)m[4 + k] << 8 * k;
+			f |= (uint32_t)m[0x18 + k] << 8 * k;
+			t |= (uint32_t)m[0x20 + k] << 8 * k;
+		}
+		c = now - (uint32_t)((uint32_t)now - (uint32_t)c);
+		kg_follow_add(r->follow, m[0] - 83, c, m[8] / 128.0, (int32_t)f * KG_NCO - KG_IF, t * 20LL + m[0x1e], (m[0x42] | m[0x43] << 8) * 0.1);
+	}
+	r->jobs++;
+}
 static void raw_job(struct kg_galileo *r)
 {
 	uint32_t h[8] = { 0 }, at = 0;
@@ -226,19 +267,7 @@ static void raw_job(struct kg_galileo *r)
 		}
 	}
 	memset(r->found, 0, sizeof(r->found));
-	{
-		int n = kg_gal_measure(&r->eng, r->ring, RAW_SIZE - 1, RAW_WANT * 1024, RAW_TENTHS, first, r->found, sizeof(r->found)), o;
-
-		r->took = cpu_time() - c0;
-		o = snprintf(r->text, sizeof(r->text), "Galileo: %d in %.2f s (%d):", n, r->took, (int)((seen + 1024) % 2048) - 1024);
-		for (int i = 1; i <= 36 && o < (int)sizeof(r->text) - 30; i++) {
-			double cn0, z = kg_gal_strength(i, &cn0);
-
-			if (z > 5)
-				o += snprintf(r->text + o, sizeof(r->text) - o, " E%02d %.0f", i, cn0);
-		}
-		r->fresh = n > 0;
-	}
+	raw_found(r, r->ring, RAW_SIZE - 1, RAW_WANT * 1024, first, c0, (int)((seen + 1024) % 2048) - 1024);
 	r->jobs++;
 }
 static void *raw_thread(void *arg)
@@ -249,7 +278,10 @@ static void *raw_thread(void *arg)
 
 	while (!r->stop) {
 		if (__atomic_load_n(&r->busy, __ATOMIC_ACQUIRE)) {
-			raw_job(r);
+			if (r->follow)
+				raw_follow(r);
+			else
+				raw_job(r);
 			__atomic_store_n(&r->busy, false, __ATOMIC_RELEASE);
 		}
 		usleep(50000);
@@ -269,6 +301,163 @@ static void raw_stop(struct kg_session *s)
 	free(r->ring);
 	r->ring = NULL;
 	r->running = r->busy = r->fresh = false;
+	kg_follow_free(s->follow);
+	s->follow = r->follow = NULL;
+}
+/* ---- the signature of Galileo ---- */
+/* The public key 2 in force since 10 December 2025, and the root of the Merkle tree that proves later ones: from the European GNSS Service Centre, as in GPSTest (com.android.gpstest) and github.com/Algafix/OSNMA */
+static const uint8_t key2[33] = { 0x02, 0x21, 0x92, 0x04, 0xb5, 0xca, 0x6c, 0x46, 0xb6, 0x23, 0xee, 0xed, 0x6c, 0xdd, 0x2c, 0xdd, 0xb1, 0xf7, 0xd6, 0xa7, 0x53, 0x27, 0x67, 0xe5, 0xb8, 0xda, 0x0d, 0xe1, 0xeb, 0xd6, 0x95, 0xfc, 0x99 };
+static const uint8_t tree[32] = { 0x83, 0x2e, 0x15, 0xed, 0xe5, 0x56, 0x55, 0xea, 0xc6, 0xe3, 0x99, 0xa5, 0x39, 0x47, 0x7b, 0x7c, 0x03, 0x4c, 0xce, 0x24, 0xc3, 0xc9, 0x3f, 0xfc, 0x90, 0x4a, 0xcd, 0x9b, 0xf8, 0x42, 0xf0, 0x4e };
+/* The orbit as Galileo has signed it is better than one from the internet, that nobody has: it takes its place */
+static void signed_orbit(struct kg_session *s, const struct kg_osnma_event *e)
+{
+	static const struct { int from, n; } part[5] = { { 6, 120 }, { 6, 120 }, { 6, 122 }, { 6, 120 }, { 6, 67 } };
+	uint8_t b[16 * 6] = { 0 };
+	int at = 0, sat = satno(SYS_GAL, e->prn);
+	int64_t sec = e->when * 30;
+	eph_t eph, *old = &s->eng.nav.nav.eph[sat - 1];
+	gtime_t t = kg_time(&s->eng, s->eng.clock);
+	double p[3], q[3], c, d, var, far = 1e9;
+
+	for (int w = 0; w < 5; w++) {
+		setbitu(b, 128 * (w + 1), 6, w + 1);
+		for (int i = 0; i < part[w].n; i++, at++)
+			setbitu(b, 128 * (w + 1) + part[w].from + i, 1, getbitu(e->data, at, 1));
+	}
+	setbitu(b, 128 * 5 + 73, 12, sec / 604800 % 4096);
+	setbitu(b, 128 * 5 + 85, 20, sec % 604800);
+	if (!t.time || !decode_gal_inav(b, &eph, NULL, NULL) || eph.sat != sat || fabs(timediff(eph.toe, t)) > MAXDTOE_GAL)
+		return;
+	eph2pos(t, &eph, p, &c, &var);
+	if (old->sat == sat && fabs(timediff(old->toe, t)) < MAXDTOE_GAL) {
+		eph2pos(t, old, q, &d, &var);
+		far = sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2])) + fabs(c - d) * CLIGHT;
+	}
+	if (far > 30 && far < 1e9)              /* two sets of the same satellite differ by a few metres */
+		say(s, "E%02d: the orbit from the internet is wrong by %.0f m, the signed one takes its place", e->prn, far);
+	if (far > 30 || timediff(eph.toe, old->toe) > 0) {
+		*old = eph;
+		s->eng.nav.sigma[sat - 1] = 0;
+	}
+}
+static void signed_data(void *arg, const struct kg_osnma_event *e)
+{
+	struct kg_session *s = arg;
+	struct kg_trust *t = &s->trust[e->prn];
+
+	if (e->adkd == KG_OS_TIME)
+		return;
+	/* [ICD 8.1] The keys are public after half a minute. Whoever repeats a recording, or signs with them, is late: only a clock from elsewhere shows it */
+	{
+		gtime_t a = s->now ? s->now(s->arg) : (gtime_t){ 0 }, b = kg_time(&s->eng, s->eng.clock);
+		bool late = a.time && b.time && fabs(timediff(a, b)) > 15;
+
+		if (late != s->late)
+			say(s, late ? "the system's clock is %.0f s beside the satellites: their signatures prove nothing" : "the system's clock fits the satellites again (%.0f s)", timediff(a, b));
+		s->late = late;
+		if (late)
+			return;
+	}
+	if (e->genuine) {
+		if (!t->good || t->bad)
+			say(s, "E%02d: the signature of its orbit is right", e->prn);
+		t->good = kg_boottime();
+		t->bits += e->bits;
+		t->bad = 0;
+		signed_orbit(s, e);
+	} else {                                /* all pages with right checksums, and still not what Galileo has signed */
+		int was = t->bad;
+
+		t->wrong = kg_boottime();
+		t->bad += e->whole ? 2 : 1;     /* the other ones are put together from several half minutes */
+		if (was < 4 && t->bad >= 4)
+			say(s, "E%02d: WRONG SIGNATURE, not used any more", e->prn);
+	}
+}
+void kg_session_osnma(struct kg_session *s, bool on)
+{
+	s->sign = on;
+	if (on && !s->osnma && (s->osnma = kg_osnma_new(signed_data, s))) {
+		kg_osnma_key(s->osnma, 2, key2, sizeof(key2));
+		kg_osnma_tree(s->osnma, tree);
+	}
+}
+/* two wrong ones, or four that were put together: out, until ten minutes have passed or a right one comes */
+static bool forged(const struct kg_session *s, int prn) { return s->trust[prn].bad >= 4 && kg_boottime() - s->trust[prn].wrong < 600; }
+static void follow_epoch(struct kg_session *s)
+{
+	int prn, week = 0;
+	int64_t ms;
+	struct kg_page p = { .frame = -1, .len = 29 };
+	double now = kg_boottime(), tow;
+
+	if (s->follow && kg_follow_lost(s->follow) && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE)) {
+		say(s, "gap in the samples");
+		kg_follow_free(s->follow);
+		s->follow = s->raw.follow = NULL;
+	}
+	/*
+	 * It takes a third of a processor. So without a pause only while an app reads the messages; else a check of at most four minutes twice per hour, over as soon as everything
+	 * that can be followed has a right signature. Something wrong is looked at until it is over.
+	 */
+	{
+		bool app = s->reading && s->reading(s->arg), bad = false, all = s->follow != NULL, strong = app;
+
+		for (int i = 1; i <= 36; i++) {
+			double cn0;
+
+			bad |= forged(s, i);
+			strong |= kg_gal_strength(i, &cn0) > 6 && cn0 >= 21;
+			if (s->follow && kg_follow_has(s->follow, i))
+				all &= s->trust[i].good > s->checking;
+		}
+		if (s->follow && !app && !bad && ((all && now - s->checking > 60) || now - s->checking > 240) && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE)) {
+			uint8_t m[12] = { 12 };
+
+			say(s, "Galileo's signature checked for %.0f s", now - s->checking);
+			kg_follow_free(s->follow);
+			s->follow = s->raw.follow = NULL;
+			s->checking = 0;
+			s->checked = now;
+			send_message(s, 0x55, m, sizeof(m));
+		}
+		if (s->sign && s->osnma && s->ours && s->eng.run && s->eng.verified && !s->follow && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE) &&
+		    (app || bad || (strong && (!s->checked || now - s->checked > 1800)))) {
+			uint8_t m[12] = { 12, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
+
+			kg_follow_clear(s->fd);
+			if (send_message(s, 0x55, m, sizeof(m)))
+				s->follow = kg_follow_new(s->fd);
+			if (!s->checking)
+				s->checking = now;
+		}
+	}
+	if (!s->follow)
+		return;
+	tow = time2gpst(kg_time(&s->eng, s->eng.clock), &week);
+	while (kg_follow_page(s->follow, &prn, &ms, p.data)) {
+		int w = week - 1024 + (ms * 1e-3 - tow > 302400 ? -1 : 0);      /* Galileo counts from 22 August 1999 */
+
+		if (prn == s->forge || s->forge == 99)
+			kg_osnma_forge(p.data);
+		p.num = prn + 83;
+		p.sub = p.data[0] & 63;
+		if (s->page)
+			s->page(s->arg, &p);
+		kg_osnma_page(s->osnma, prn, w, (int)(ms / 1000), p.data);
+	}
+	if (now - s->told > 30) {
+		const struct kg_osnma_count *n = kg_osnma_counts(s->osnma);
+		static const char *st[4] = { "not known yet", "test", "in operation", "DO NOT USE" };
+		char b[260];
+
+		s->told = now;
+		kg_follow_text(s->follow, b, sizeof(b));
+		say(s, "%s", b);
+		say(s, "OSNMA: %s; %u pages, %u roots right, %u wrong, %u keys right, %u wrong, %u tags right, %u wrong", st[kg_osnma_status(s->osnma)], n->pages, n->roots, n->bad_roots, n->keys, n->bad_keys, n->tags, n->bad_tags);
+		kg_osnma_text(s->osnma, b, sizeof(b));
+		say(s, "OSNMA:%s", b);
+	}
 }
 /* after each epoch: takes over what the thread has found, for the next one, and gives it a new job */
 static void raw_epoch(struct kg_session *s)
@@ -277,7 +466,7 @@ static void raw_epoch(struct kg_session *s)
 	double now = kg_boottime();
 	struct kg_nav nav;
 
-	if (!r->every || !s->ours || !s->eng.run || !s->eng.verified || __atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || now - r->asked < (r->every > 0 ? r->every : s->eng.fix.hacc > 12 ? 5 : 30))
+	if (!r->every || !s->ours || !s->eng.run || !s->eng.verified || __atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || now - r->asked < (r->every > 0 ? r->every : s->follow ? 10 : s->eng.fix.hacc > 12 ? 5 : 30))
 		return;
 	if (r->text[0])
 		say(s, "%s", r->text);
@@ -303,7 +492,10 @@ static void raw_epoch(struct kg_session *s)
 	memcpy(nav.sigma, s->eng.nav.sigma, sizeof(nav.sigma));
 	r->eng.nav = nav;
 	r->asked = now;
-	{
+	r->follow = s->follow;
+	if (r->follow) {
+		__atomic_store_n(&r->busy, true, __ATOMIC_RELEASE);
+	} else {
 		uint8_t m[8] = { 8, 0, 0, 0, RAW_WANT & 0xff, RAW_WANT >> 8 };
 		uint32_t none[8] = { 0 };
 		struct load clear = { sizeof(none), RAW_HEAD, (uintptr_t)none };        /* or the thread would take the old ones */
@@ -325,7 +517,10 @@ static size_t raw_add(struct kg_session *s, uint8_t *d, size_t len)
 		memset(d + len, 0, 16 + 116u * d[12] - len);
 		len = 16 + 116u * d[12];
 	}
-	for (int i = 0; i < r->found[12] && d[12] < KG_MAXMEAS; i++, len += 116) {
+	for (int i = 0; i < r->found[12] && d[12] < KG_MAXMEAS; i++) {
+		if (forged(s, r->found[16 + 116 * i] - 83))
+			continue;
+		len += 116;
 		memcpy(d + 16 + 116 * d[12], r->found + 16 + 116 * i, 116);
 		d[12]++;
 	}
@@ -465,6 +660,7 @@ static void message(struct kg_session *s, const struct kg_msg *m)
 		} else {
 			kg_engine_epoch(&s->eng, m->data, m->len);
 		}
+		follow_epoch(s);
 		raw_epoch(s);
 		if (ran && !s->eng.run) {
 			/* the core has taken over our wrong time and marks it as confirmed: only a restart cleans that */

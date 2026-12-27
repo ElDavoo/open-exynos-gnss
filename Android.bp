@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+//
+// For a ROM: PRODUCT_PACKAGES += gps.default.kepler kgnss-supl, and ro.vendor.gps.supl_service=1. The firmware is in
+// https://github.com/ElDavoo/open-exynos-gnss-firmware
+package {
+    default_applicable_licenses: ["open-exynos-gnss_license"],
+}
+
+license {
+    name: "open-exynos-gnss_license",
+    visibility: [":__subpackages__"],
+    license_kinds: [
+        "SPDX-license-identifier-BSD",
+        "SPDX-license-identifier-MIT",
+    ],
+    license_text: ["LICENSE"],
+}
+
+cc_defaults {
+    name: "kgnss_defaults",
+    vendor: true,
+    c_std: "gnu11",
+    cflags: [
+        "-O2",
+        "-DENAGLO",
+        "-DENAGAL",
+        "-DENACMP",
+        "-DENAQZS",
+        "-DuECC_SUPPORT_COMPRESSED_POINT=1",
+        "-fvisibility=hidden",
+        "-ffunction-sections",
+        "-fdata-sections",
+        "-Wno-error",
+    ],
+    local_include_dirs: [
+        "src",
+        "third_party/RTKLIB/src",
+        "third_party/android/include",
+        "third_party/micro-ecc",
+    ],
+    ldflags: ["-Wl,--gc-sections"],
+    shared_libs: ["liblog"],
+}
+
+// RTKLIB, third_party/RTKLIB/license.txt
+cc_library_static {
+    name: "libkgnss_rtklib",
+    defaults: ["kgnss_defaults"],
+    srcs: [
+        "third_party/RTKLIB/src/ephemeris.c",
+        "third_party/RTKLIB/src/geoid.c",
+        "third_party/RTKLIB/src/ionex.c",
+        "third_party/RTKLIB/src/pntpos.c",
+        "third_party/RTKLIB/src/preceph.c",
+        "third_party/RTKLIB/src/rcvraw.c",
+        "third_party/RTKLIB/src/rinex.c",
+        "third_party/RTKLIB/src/rtkcmn.c",
+        "third_party/RTKLIB/src/sbas.c",
+        "third_party/micro-ecc/uECC.c",
+    ],
+    cflags: ["-w"],
+}
+
+// long sums over samples
+cc_library_static {
+    name: "libkgnss_samples",
+    defaults: ["kgnss_defaults"],
+    srcs: [
+        "src/gal.c",
+        "src/galnav.c",
+    ],
+    cflags: [
+        "-O3",
+        "-ffast-math",
+    ],
+}
+
+cc_library_static {
+    name: "libkgnss",
+    defaults: ["kgnss_defaults"],
+    srcs: [
+        "src/betp.c",
+        "src/engine.c",
+        "src/follow.c",
+        "src/list.c",
+        "src/nav.c",
+        "src/osnma.c",
+        "src/p521.c",
+        "src/predict.c",
+        "src/raw.c",
+        "src/session.c",
+        "src/supl.c",
+    ],
+    whole_static_libs: [
+        "libkgnss_rtklib",
+        "libkgnss_samples",
+    ],
+}
+
+cc_library_shared {
+    name: "gps.default.kepler",
+    stem: "gps.default",
+    defaults: ["kgnss_defaults"],
+    relative_install_path: "hw",
+    srcs: ["src/hal.c"],
+    static_libs: ["libkgnss"],
+}
+
+cc_binary {
+    name: "kgnss",
+    defaults: ["kgnss_defaults"],
+    srcs: ["src/kgnss-cli.c"],
+    static_libs: ["libkgnss"],
+}
+
+cc_binary {
+    name: "kgnss-supl",
+    defaults: ["kgnss_defaults"],
+    srcs: ["src/supl-cli.c"],
+    static_libs: ["libkgnss"],
+    init_rc: ["android/kgnss-supl.rc"],
+}

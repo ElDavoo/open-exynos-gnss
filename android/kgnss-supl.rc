@@ -1,0 +1,10 @@
+# Assisted GPS for the GNSS service, which may not use the network itself. ro.vendor.gps.supl_service=1 tells the library
+service vendor.kgnss-supl /vendor/bin/kgnss-supl
+    class late_start
+    user system
+    group system inet
+    disabled
+    oneshot
+
+on property:vendor.gps.supl=1
+    start vendor.kgnss-supl

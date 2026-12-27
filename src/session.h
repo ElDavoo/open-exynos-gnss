@@ -2,6 +2,8 @@
 #ifndef KG_SESSION_H
 #define KG_SESSION_H
 #include "kgnss.h"
+#include "follow.h"
+#include "osnma.h"
 #include <pthread.h>
 #include <stdio.h>
 
@@ -14,13 +16,24 @@ struct kg_galileo {
 	struct kg_engine eng;           /* what the engine knew when the samples were asked for */
 	double asked, every, took;      /* CLOCK_BOOTTIME; s between two jobs; processor time of the last one */
 	uint8_t *ring;
+	struct kg_follow *follow;       /* the samples come from there */
 	uint8_t found[16 + 116 * 36];   /* the result, as in a 0x49 message */
 	bool fresh;
 	unsigned jobs, lost;
 	char text[200];                 /* about the last job, for people */
 };
+/* what is known about the signature of a satellite's orbit */
+struct kg_trust { double good, wrong; int bits, bad; };        /* CLOCK_BOOTTIME of the last right one and of the last wrong one; bits checked; wrong ones since the last right one */
 struct kg_session {
 	struct kg_galileo raw;
+	struct kg_follow *follow;       /* while the messages of Galileo are read */
+	struct kg_osnma *osnma;
+	struct kg_trust trust[37];
+	bool sign;                      /* wanted */
+	bool late;                      /* the time of the satellites is not that of the system */
+	int forge;                      /* for tests: this Galileo satellite sends wrong orbits; 99: all */
+	double told, checking, checked; /* CLOCK_BOOTTIME: the last report; when this check began, 0: none; when the last one ended */
+	bool (*reading)(void *);        /* does an app want the messages? Then without a pause. May be NULL */
 	struct kg_engine eng;
 	struct kg_parser ps;
 	int fd;
@@ -49,6 +62,7 @@ bool kg_session_start(struct kg_session *s);
 bool kg_session_step(struct kg_session *s, int timeout_ms, int wake);  /* false: the core is gone, start again */
 void kg_session_stop(struct kg_session *s);
 void kg_session_galileo(struct kg_session *s, double every);      /* before the start: look for Galileo every so many seconds; 0: never; -1: every 5 or 30, as good as the position is. Needs our own firmware from 0.6 on */
+void kg_session_osnma(struct kg_session *s, bool on);   /* read the messages of Galileo and check their signature; needs kg_session_galileo() */
 void kg_session_list(struct kg_session *s);
 bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n);      /* for research */
 bool kg_orbits_save(const struct kg_nav *n, const char *path);
