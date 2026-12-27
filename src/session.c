@@ -203,7 +203,7 @@ static void geo_prepare(struct kg_galileo *r, const uint8_t *ring, uint64_t mask
 	const double *p = kg_where(&r->eng, &unc);
 	struct kg_geo_search *g = &r->search;
 	int next = -1;
-	bool any = false;
+	bool any = false, irn = false;
 	double hz = 0;
 
 	if (__atomic_load_n(&g->state, __ATOMIC_ACQUIRE) != GEO_IDLE || !p || !r->eng.run || end < want)
@@ -242,9 +242,11 @@ static void geo_prepare(struct kg_galileo *r, const uint8_t *ring, uint64_t mask
 			g->freq[g->n++] += hz;
 		}
 	}
-	/* NavIC: one every five minutes, because it takes long. Its satellites stand or move between 32 and 132 degrees east */
-	if (!r->jobs || now - g->irn_tried > 300) {
-		double llh[3], turn, hz;
+	/* NavIC: one every five minutes, because it takes long, and after all of them were tried twice an hour. Its satellites stand or move between 32 and 132 degrees east */
+	for (int i = SBAS_N; i < GEO_ALL; i++)
+		irn |= r->geo[i].sure;
+	if (!r->jobs || now - g->irn_tried > (irn || g->irn <= IRN_N ? 300 : 1800)) {
+		double llh[3], turn;
 
 		ecef2pos(p, llh);
 		turn = fmod(llh[1] * R2D - 82 + 540, 360) - 180;

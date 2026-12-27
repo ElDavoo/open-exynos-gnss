@@ -99,6 +99,7 @@ The Indian satellites from NVS-01 (2023) on send a civil signal on 1575.42 MHz (
 | A real signal: NVS-01 (I10) in the same recording from Tokyo | found at 107 σ, no other of the 14 codes above 6.8 σ (limit 8.5); followed at 40 dB-Hz; the one whole frame in it is right, without a wrong symbol. Its orbit is 0.21 m and its clock less than 0.01 m beside the one that was published for L5 |
 | Simulated samples of this receiver (`test/navic.c`) | found and followed at 28 dB-Hz, 98 % of the symbols right; at 26 dB-Hz 92 %, still enough for the decoder |
 | Simulated frames with noise, and a position in Bangalore (`make test`) | about 100 wrong symbols of 1200 corrected; both satellites used |
+| On the tablet: an artificial NavIC 6 above 32.5 degrees east, mixed into the live samples (`test/fake-sbas.h`) | found at 30 dB-Hz, confirmed 14 s later, followed beside five Galileo satellites, every frame right; used in the position; GPSTest shows it with elevation and azimuth |
 
 ## Galileo's signature (OSNMA)
 
