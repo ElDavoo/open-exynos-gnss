@@ -454,8 +454,9 @@ static int hal_init(GpsCallbacks *cb)
 		return 0;
 	g.wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	g.alive = true;
+	/* no SCHEDULING: then Android stops us after each position if the next one is wanted 10 s later or more, and wakes the device for it. We would go on all the time */
 	if (cb->set_capabilities_cb)
-		cb->set_capabilities_cb(GPS_CAPABILITY_SCHEDULING | GPS_CAPABILITY_MSB | GPS_CAPABILITY_ON_DEMAND_TIME | GPS_CAPABILITY_MEASUREMENTS |
+		cb->set_capabilities_cb(GPS_CAPABILITY_MSB | GPS_CAPABILITY_ON_DEMAND_TIME | GPS_CAPABILITY_MEASUREMENTS |
 				       GPS_CAPABILITY_NAV_MESSAGES);
 	if (cb->size >= sizeof(GpsCallbacks) && cb->set_system_info_cb)
 		cb->set_system_info_cb(&info);
