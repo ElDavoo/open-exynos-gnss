@@ -7,7 +7,7 @@ The core (`K140`, firmware `K140_TRK_RAM_4.0.28.a2`, device `/dev/gnss_ipc`) onl
 | | Samsung's files | This project |
 |---|---|---|
 | Programs | `gpsd` 4.8 MB, `gps.default.so` 240 KB, both closed | `gps.default.so` 635 KB, open; no daemon |
-| Satellites | GPS, GLONASS, BeiDou | GPS, GLONASS, BeiDou, and with the open firmware **Galileo**, **SBAS** (EGNOS, WAAS, MSAS, GAGAN and all others), **QZSS** (L1 C/A and L1S) and **NavIC L1**. [The last three only in recordings and simulations so far](#sbas-egnos-waas-msas-gagan-), not on the tablet |
+| Satellites | GPS, GLONASS, BeiDou. `gpsd` also contains code for SBAS and QZSS; we have not seen it in use | GPS, GLONASS, BeiDou, and with the open firmware **Galileo**, **SBAS** (EGNOS, WAAS, MSAS, GAGAN and all others), **QZSS** (L1 C/A and L1S) and **NavIC L1**. [The last three only in recordings and simulations so far](#sbas-egnos-waas-msas-gagan-), not on the tablet |
 | Forged satellites | not noticed | Galileo's signatures (**OSNMA**) are checked on the device; a satellite with a wrong one is not used |
 | Orbits before the satellites have sent them | from Samsung's/SiRF's server, closed format | calculated on the device from the last ones received, without a network; or, if assisted GPS is switched on in Android, current ones from a SUPL server |
 | Position | closed | Kalman filter on top of [RTKLIB](https://github.com/rtklibexplorer/RTKLIB) |
