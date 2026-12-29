@@ -52,6 +52,7 @@ struct kg_session {
 	struct kg_parser ps;
 	int fd;
 	bool lost_clock;
+	bool gnss;                      /* the device is the GNSS subsystem's: the kernel boots the core, no shared memory */
 	bool ours, over;                /* our own firmware on the core; it has turned the radio off */
 	bool right_week;                /* the system's clock is wrong by weeks: do not ask it again */
 	bool ready, rough, again;       /* the core works; the time from the system is set; it has to be started again */

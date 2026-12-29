@@ -17,6 +17,7 @@
 
 #include "zones.h"
 
+/* The driver that hands out the vendor's interface, and the one of the kernel's GNSS subsystem, which boots the core itself */
 #define DEVICE "/dev/gnss_ipc"
 /* a week that is over for certain (13 December 2026): the era of the GPS weeks begins here, right until 2046. To be raised now and then */
 #define KG_WEEK 2449
@@ -90,12 +91,50 @@ bool kg_session_raw(struct kg_session *s, uint16_t mid, const void *d, size_t n)
 	return send_message(s, mid, d, n);
 }
 
-static void raw_stop(struct kg_session *s);
-bool kg_session_start(struct kg_session *s)
+/* /dev/gnssN of the core, by the protocol the kernel says it speaks */
+static bool subsystem_device(char path[32])
+{
+	for (int i = 0; i < 8; i++) {
+		char sys[48], type[8] = "";
+		FILE *f;
+
+		snprintf(sys, sizeof(sys), "/sys/class/gnss/gnss%d/type", i);
+		if (!(f = fopen(sys, "re")))
+			continue;
+		if (fgets(type, sizeof(type), f) && !strncmp(type, "BETP", 4)) {
+			fclose(f);
+			snprintf(path, 32, "/dev/gnss%d", i);
+			return true;
+		}
+		fclose(f);
+	}
+	return false;
+}
+
+static bool boot(struct kg_session *s)
 {
 	struct load l = { s->fwlen, 0, (uintptr_t)s->fw };
 	uint32_t id = 0;
 
+	ioctl(s->fd, IOC_RESET, 0);
+	usleep(s->lost_clock ? 1500000 : 30000);        /* the crystal needs a pause then */
+	s->lost_clock = false;
+	for (uint8_t b[4096]; read(s->fd, b, sizeof(b)) > 0;)
+		;
+	if (!command(s, 0, 0x21, 0, 0, NULL) || !command(s, 0, 0x22, 0, 0, &id))
+		return false;
+	if (id != 0x03440411)
+		say(s, "unknown chip %#x", id);
+	if (ioctl(s->fd, IOC_LOAD, &l)) {
+		say(s, "firmware: %s", strerror(errno));
+		return false;
+	}
+	return command(s, 4, 1, 0x50000000, s->fwlen, NULL);
+}
+
+static void raw_stop(struct kg_session *s);
+bool kg_session_start(struct kg_session *s)
+{
 	raw_stop(s);
 	s->ready = s->rough = s->again = false;
 	s->ps.len = s->ps.done = 0;
@@ -115,25 +154,25 @@ bool kg_session_start(struct kg_session *s)
 	s->eng.g0.time = 0;
 	s->eng.tunc = 1e9;
 	s->eng.guess_unc = 0;
-	if (s->fd < 0 && (s->fd = open(DEVICE, O_RDWR | O_CLOEXEC)) < 0) {
-		say(s, "%s: %s", DEVICE, strerror(errno));
-		return false;
+	if (s->gnss && s->fd >= 0) {            /* closing turns the core off, opening boots it */
+		close(s->fd);
+		s->fd = -1;
+	}
+	if (s->fd < 0) {
+		char path[32];
+
+		s->gnss = access(DEVICE, F_OK) && subsystem_device(path);
+		if (s->gnss) {
+			usleep(s->lost_clock ? 1500000 : 30000);        /* the crystal needs a pause then */
+			s->lost_clock = false;
+		}
+		if ((s->fd = open(s->gnss ? path : DEVICE, O_RDWR | O_CLOEXEC | (s->gnss ? O_NONBLOCK : 0))) < 0) {
+			say(s, "%s: %s", s->gnss ? path : DEVICE, strerror(errno));
+			return false;
+		}
 	}
 	kg_record(s, 4, NULL, 0);
-	ioctl(s->fd, IOC_RESET, 0);
-	usleep(s->lost_clock ? 1500000 : 30000);        /* the crystal needs a pause then */
-	s->lost_clock = false;
-	for (uint8_t b[4096]; read(s->fd, b, sizeof(b)) > 0;)
-		;
-	if (!command(s, 0, 0x21, 0, 0, NULL) || !command(s, 0, 0x22, 0, 0, &id))
-		return false;
-	if (id != 0x03440411)
-		say(s, "unknown chip %#x", id);
-	if (ioctl(s->fd, IOC_LOAD, &l)) {
-		say(s, "firmware: %s", strerror(errno));
-		return false;
-	}
-	if (!command(s, 4, 1, 0x50000000, s->fwlen, NULL))
+	if (!s->gnss && !boot(s))
 		return false;
 	s->started = s->heard = kg_boottime();
 	return send_message(s, 0x2b, "\3\0\0\0\1\0\1", 7);
@@ -152,7 +191,8 @@ void kg_session_stop(struct kg_session *s)
 			while (!s->over && kg_boottime() - t < 1.3 && kg_session_step(s, 50, -1))
 				;
 		usleep(s->over ? 5000 : 0);
-		ioctl(s->fd, IOC_RESET, 0);
+		if (!s->gnss)                   /* the subsystem driver turns the core off when closed */
+			ioctl(s->fd, IOC_RESET, 0);
 		close(s->fd);
 	}
 	s->fd = -1;
@@ -606,7 +646,7 @@ static void follow_epoch(struct kg_session *s)
 			s->checked = now;
 			send_message(s, 0x55, m, sizeof(m));
 		}
-		if ((s->sign || geo) && s->osnma && s->ours && s->eng.run && s->eng.verified && !s->follow && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE) &&
+		if ((s->sign || geo) && !s->gnss && s->osnma && s->ours && s->eng.run && s->eng.verified && !s->follow && !__atomic_load_n(&s->raw.busy, __ATOMIC_ACQUIRE) &&
 		    (app || bad || geo || (strong && (!s->checked || now - s->checked > 1800)))) {
 			uint8_t m[12] = { 12, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff };
 
@@ -691,7 +731,7 @@ static void raw_epoch(struct kg_session *s)
 	double now = kg_boottime();
 	struct kg_nav nav;
 
-	if (!r->every || !s->ours || !s->eng.run || !s->eng.verified || __atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || now - r->asked < (r->every > 0 ? r->every : s->follow ? 10 : s->eng.fix.hacc > 12 ? 5 : 30))
+	if (s->gnss || !r->every || !s->ours || !s->eng.run || !s->eng.verified || __atomic_load_n(&r->busy, __ATOMIC_ACQUIRE) || now - r->asked < (r->every > 0 ? r->every : s->follow ? 10 : s->eng.fix.hacc > 12 ? 5 : 30))
 		return;
 	if (r->text[0])
 		say(s, "%s", r->text);
