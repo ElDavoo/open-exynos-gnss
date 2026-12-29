@@ -171,6 +171,8 @@ python3 scripts/extract-firmware.py gpsd kepler-k140.bin
 
 On the device: `gps.default.so` goes to `/vendor/lib64/hw/`, the firmware to `/vendor/firmware/open-gnss-k140.bin` (or the vendor's as `kepler-k140.bin`), `android/gps_debug.conf` to `/vendor/etc/`, and the SELinux rules are in `android/sepolicy.rule`. The kernel needs the driver for the core ([linux-exynos7870](https://github.com/alessandro-fontana/linux-exynos7870/pull/2)) and a running modem, as the core uses the modem's radio chip.
 
+This branch also works with the driver in the kernel's GNSS subsystem ([linux-exynos7870](https://github.com/ElDavoo/linux-exynos7870/tree/upstream/sx9500-gnss), `drivers/gnss/exynos7870.c`), where the core is `/dev/gnss0` with protocol `BETP` and the kernel loads the firmware and boots it. That interface gives no access to the raw samples, so Galileo from samples, OSNMA, SBAS and NavIC are not available with it. Tried indoors on an SM-T585: search list, symbols and signal strength as with the other driver; no position was waited for.
+
 ## Related projects
 
 - [open-exynos-gnss-firmware](https://github.com/ElDavoo/open-exynos-gnss-firmware): open firmware for the core itself
